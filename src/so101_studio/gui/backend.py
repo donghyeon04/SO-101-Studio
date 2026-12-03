@@ -61,6 +61,9 @@ REASON_EXTRA = {"z_ceiling": "허용 상자보다 높습니다"}  # service.targ
 BUSY_TEXT = "팔이 아직 움직이고 있습니다"
 US_BUILDING_TEXT = "초음파 기준값을 재는 중입니다(팔이 대기 자세에서 레이더를 세 바퀴 돌립니다)"  # gui-spec 12.11
 EXPLAIN_SPEED_PCT = 30  # 설명 모드 속도(gui-spec 12.11)
+DEVICE_JOB_TEXT = "장치 작업 중입니다({})"  # gui-spec 12.13 잠금
+DEVICE_SPEED_PCT = 30  # 장치 작업이 팔을 움직일 때 속도 상한(12.13)
+NO_BASELINE_TEXT = "레이더 기준값이 없습니다. 장치 › ESP32 › 레이더 기준값에서 재세요"
 EXPLAIN_PAUSE_S = 2.0  # 설명 모드 자동 실행이 흐름 단계마다 쉬는 시간
 PERCEPTION_TEXT = {"manual": "수동", "sim": "초음파(가상)", "real": "초음파(실물)"}
 CALIBRATING_TEXT = "캘리브레이션 측정 중입니다(팔 연결을 잠시 끊고 포트를 직접 엽니다)"
@@ -74,6 +77,16 @@ PHYSICS_FAILED_TEXT = "물리 시뮬레이션이 멈췄습니다: {}. 앱을 다
 SAVED_RESTART_TEXT = "저장했습니다. MuJoCo 시뮬레이션은 앱을 다시 시작해야 적용됩니다"
 LINKWATCH_TEXT = "linkwatch를 실행 중입니다. 끝나면 팔을 다시 연결합니다"
 LOG_LEVELS = {"DEBUG": "INFO", "INFO": "INFO", "WARN": "WARNING", "ERROR": "ERROR", "FATAL": "ERROR"}
+
+
+def baseline_diff(old, new) -> dict | None:
+    """두 기준값의 같은 각도 차이: 비교한 각도 수, 가장 큰 차이(mm), 20mm 넘는 각도 수. 지금 기준값이 없으면 None."""
+    if old is None:
+        return None
+    diffs = [abs(new.d[a] - old.d[a]) for a in new.d if a in old.d and new.d[a] is not None and old.d[a] is not None]
+    return {"angles": len(diffs), "max_mm": round(max(diffs), 1) if diffs else None, "over20": sum(d > 20 for d in diffs)}
+
+
 def failed_reason(arm) -> str | None:
     """MuJoCo 물리가 멈췄으면 이유(gui-spec 12.8). SimDriver·실물 드라이버나 시험용 가짜 팔에는 속성이 없다."""
     return getattr(getattr(arm, "driver", None), "failed_reason", None)
@@ -208,6 +221,9 @@ class Backend:
         self.perception_source = self.source  # 작업 실행이 쓰는 인식 소스: 수동 또는 초음파(가상·실물)
         self.perception_kind = "manual"
         self._us_building = False  # 초음파(가상) 기준값을 재는 중
+        self._device_job: str | None = None  # 장치 작업(기준값 재기·probe) 이름. 켜진 동안 조그·작업·연결 바꾸기를 막는다(12.13)
+        self._device_lock = threading.Lock()  # 두 번 눌러도 장치 작업은 하나만
+        self._baseline_pending: tuple | None = None  # (소스, 잰 파일, Baseline): [이 기준값 쓰기] 전까지 지금 기준값은 그대로
         # 페이지 모듈과 순환하지 않게 여기서 부른다
         from .sensors.ultrasonic_view import UltrasonicLog
 
@@ -218,6 +234,7 @@ class Backend:
         self._flow: tuple = ("idle", None)  # 캡션용 마지막 흐름 단계(pace의 step, stage)
         self._make_studio()
         self._reconnect_failed = False
+        self._reconnect_keys: set[str] = set()  # 바꿨지만 다시 연결해야 적용되는 파라미터(gui-spec 12.12 ①)
         self.paused = False
         if viser_port is not None:
             self.scene = Scene3D(cfg, self.arm.ws, self.arm.kin, viser_port, viser_host)
@@ -321,6 +338,39 @@ class Backend:
         self.record_finish()
         return self._connect_real()
 
+    def connection_busy(self) -> bool:
+        """연결을 바꾸거나 다시 연결하면 안 되는 때(gui-spec 12.12): 팔이 움직이거나 조그 중, 교시 기록, 작업 실행, 정책 실행, linkwatch, 캘리브레이션, 초음파 기준값 재기.
+        멈춤·fault는 다시 연결하면 새 컨트롤러가 되므로 막지 않는다."""
+        moving = any(a.ctl is not None and a.ctl.state in ("moving", "teleop") for a in self._arms())
+        policy = self.policy is not None and getattr(self.policy, "_thread", None) is not None and self.policy._thread.is_alive()
+        return moving or policy or self.recording() or self.task_running() or self._linkwatching or self._calibrating or self._us_building or bool(self._device_job)
+
+    def reconnect_pending(self) -> list[str]:
+        """바꿨지만 다시 연결해야 적용되는 파라미터 이름(table_z_mm·tip_floor_mm·control_hz·가속)."""
+        return sorted(self._reconnect_keys)
+
+    def apply_reconnect(self) -> tuple[str | None, list[str] | None]:
+        """[다시 연결해 적용](gui-spec 12.12 ①): 시뮬레이션 팔과 실제 팔(있으면)을 다시 연결해 바꾼 연결 값을 쓴다.
+        통신이 멀쩡해도 한다. 팔은 움직이지 않고 토크는 그대로다. (실패 이유, 토크가 꺼진 서보). 스레드에서 부른다."""
+        if not self._reconnect_keys:
+            return "다시 연결해야 적용되는 바뀐 값이 없습니다", None
+        if self.connection_busy():
+            return BUSY_TEXT, None
+        ok, msg = self.sim.connect()
+        if not ok:
+            return f"시뮬레이션 팔을 다시 연결하지 못했습니다: {msg}", None
+        torque_off = None
+        if self.real:
+            self.record_finish()
+            problem, torque_off = self._connect_real()
+            if problem:
+                return problem, None
+        else:
+            self._make_studio()
+        self.arm.log_event("reconnect_apply", {"keys": sorted(self._reconnect_keys)})
+        self._reconnect_keys.clear()
+        return None, torque_off
+
     def _pick_port(self) -> str:
         cfg = self.real.cfg
         return pick_port(list_serial_ports(), cfg.board_serial, None, self.arm_info["local"].get("port"), cfg.port)[0]
@@ -365,6 +415,8 @@ class Backend:
     def move_lock(self) -> str | None:
         """실제 팔을 움직일 수 없으면 이유: 새 팔이거나 캘리브레이션이 다를 때(decisions/0027), 통신이 끊겼을 때(0031).
         초음파(가상) 기준값을 재는 동안(팔이 대기 자세로 가 있다)이 맨 앞이다(gui-spec 12.11)."""
+        if self._device_job:
+            return DEVICE_JOB_TEXT.format(self._device_job)
         if self._us_building:
             return US_BUILDING_TEXT
         if self.real is None:
@@ -757,14 +809,14 @@ class Backend:
         elif kind == "real":
             if not port:
                 return "ESP32 센서 보드 페이지에서 실제 포트를 먼저 연결하세요"
+            board = getattr(self, "esp_board", None)  # 장치 › ESP32 페이지의 연결(pages/esp32.board_of가 단다)
+            if board is not None and board.connected:  # 팔의 ESP32 중계(EspHub)는 받은 줄을 한 곳에만 주므로 둘이 읽으면 메시지가 갈린다
+                return "장치 › ESP32 페이지에서 [끊기]를 먼저 누르세요(같은 포트를 둘이 읽을 수 없습니다)"
             try:
                 src = make_ultrasonic_source(self.arm, sim=False, port=port)
-                if not src.baseline_path.exists():
-                    with contextlib.suppress(Exception):
-                        src.close()  # 연 포트를 남기지 않는다
-                    return f"기준값 파일이 없습니다. radar_check --port {port} calibrate로 빈 작업대 기준값을 먼저 재세요"
                 src.connect()
-                src.baseline = radar.Baseline.load(src.baseline_path)  # 만든 직후 None이다(8.9)
+                if src.baseline_path.exists():  # 없으면 열기만 하고 작업 시작이 막는다(12.13: 기준값은 장치 › ESP32에서 잰다)
+                    src.baseline = radar.Baseline.load(src.baseline_path)  # 만든 직후 None이다(8.9)
             except (OSError, SystemExit, ValueError) as e:
                 if src is not self.source:  # 열다 만 포트를 닫는다
                     with contextlib.suppress(Exception):
@@ -782,6 +834,95 @@ class Backend:
         self._changed_objects()  # 3D: 초음파면 정답을 진하게 그리지 않는다
         self.arm.log_event("perception", {"kind": kind})
         return None
+
+    # ---- 장치 작업: 레이더 기준값·probe (gui-spec 12.13)
+    def _device_ready(self) -> str | None:
+        """장치 작업을 시작할 수 없으면 이유. 초음파 소스(가상·실물)만 쓴다(Board와 같은 Link를 같이 읽지 않는다)."""
+        if self.perception_source is self.source:
+            return "작업 공간에서 인식을 초음파로 바꾼 뒤 하세요"
+        if self.connection_busy():
+            return DEVICE_JOB_TEXT.format(self._device_job) if self._device_job else BUSY_TEXT
+        if self.real is not None:
+            return self._real_blocked()
+        return self.move_lock()
+
+    def _claim_device(self, name: str) -> str | None:
+        """검사와 _device_job 켜기를 한 번에(두 번 누른 단추가 둘 다 지나가지 않게). 못 하면 이유."""
+        with self._device_lock:
+            if why := self._device_ready():
+                return why
+            self._device_job = name
+            return None
+
+    def measure_baseline(self) -> dict | str:
+        """[기준값 재기]: 팔을 레이더 비킴 자세(속도 30% 이하)로 보내고 빈 작업대 4바퀴. 잰 값은 runs/<시각>/scans/baseline.json에만 쓰고,
+        지금 기준값은 write_baseline() 전까지 그대로다. 결과 dict(angles·unstable·path·diff) 또는 이유. 스레드에서 부른다."""
+        if why := self._claim_device("레이더 기준값 재기"):
+            return why
+        src, arm = self.perception_source, self.arm  # 실물이 있으면 실행 방식과 상관없이 실물 팔(arm)
+        self._us_building = True
+        speed = arm.speed
+        capped = min(speed, DEVICE_SPEED_PCT)
+        try:
+            arm.set_speed(capped)
+            if why := self._run_on(arm, lambda a: a.skills.radar_clear()):
+                return f"레이더 비킴 자세로 가지 못해 재지 않았습니다: {why}"
+            out = Path(self.run_dir or tempfile.mkdtemp()) / "scans" / "baseline.json"
+            old_path, old = src.baseline_path, src.baseline
+            esp = getattr(src, "esp", None)  # 가상: 빈 작업대로 잰다(make_ultrasonic_source와 같음)
+            boxes = esp.boxes if esp else None
+            try:
+                src.baseline_path = out
+                if esp:
+                    esp.boxes = []
+                info = src.calibrate()
+                new = src.baseline
+            finally:
+                src.baseline_path, src.baseline = old_path, old
+                if esp:
+                    esp.boxes = boxes
+            self._baseline_pending = (src, out, new)
+            arm.log_event("us_baseline_measure", {"path": str(out), **info})
+            return {**info, "path": str(out), "diff": baseline_diff(old, new), "d": dict(new.d), "old_d": dict(old.d) if old else {}}
+        except Exception as e:  # noqa: BLE001  링크 끊김·시간 초과·이상한 값 무엇이든 화면에 이유를 보인다
+            return f"기준값을 재지 못했습니다: {e}"
+        finally:
+            if arm.speed == capped:  # 재는 동안 사람이 바꾼 속도는 그대로 둔다
+                arm.set_speed(speed)
+            self._device_job, self._us_building = None, False
+
+    def write_baseline(self) -> str | None:
+        """[이 기준값 쓰기]: 방금 잰 기준값으로 소스의 기준값 파일(실물이면 config/ultrasonic_baseline.json)을 바꾼다."""
+        pending = self._baseline_pending
+        if pending is None or pending[0] is not self.perception_source:
+            return "먼저 [기준값 재기]를 하세요"
+        if self.task_running() or self._device_job:
+            return BUSY_TEXT
+        src, out, new = pending
+        new.save(src.baseline_path)
+        src.baseline = new
+        self.us_log.set_baseline(new.d)
+        self._baseline_pending = None
+        self.arm.log_event("us_baseline_write", {"from": str(out), "to": str(src.baseline_path), "angles": len(new.d)})
+        return None
+
+    def probe_radar(self, angles: list[int]) -> list[str] | str:
+        """[probe]: 서보를 각도마다 세워 레이더 거리 중앙값을 기준값과 나란히(radar_check.probe 그대로). 팔은 움직이지 않는다."""
+        sweep = getattr(getattr(self.perception_source, "cfg", None), "radar", None)
+        lo, hi = (sweep.sweep.from_deg, sweep.sweep.to_deg) if sweep else (0, 180)
+        if not angles or any(not lo <= a <= hi for a in angles):
+            return f"각도는 {lo}~{hi}° 안의 정수로 적으세요"
+        if why := self._claim_device("레이더 probe"):
+            return why
+        from ..perception.ultrasonic import radar_check
+
+        src = self.perception_source
+        try:
+            return radar_check.probe_lines(radar_check.probe(src, angles), src.baseline)
+        except Exception as e:  # noqa: BLE001  링크 끊김·시간 초과 무엇이든 이유를 보인다
+            return f"probe를 하지 못했습니다: {e}"
+        finally:
+            self._device_job = None
 
     def draw_recognition(self) -> None:
         """작업 공간 3D의 인식 겹을 기록(us_log)이 바뀔 때만 다시 그린다. 화면 타이머가 부른다(버스 콜백에서 Viser를 부르지 않는다, 12.11)."""
@@ -858,6 +999,14 @@ class Backend:
         """작업을 시작한다. 시작하지 못하면 이유를 돌려준다."""
         if self.task_running():
             return "이미 실행 중입니다"
+        if self._device_job:
+            return DEVICE_JOB_TEXT.format(self._device_job)
+        if self.perception_source is not self.source:
+            base = getattr(self.perception_source, "baseline", None)
+            if base is None:
+                return NO_BASELINE_TEXT
+            if base.gap_ms != self.perception_source.cfg.radar_gap_ms:  # 결정 0084: 실행 중 scan이 멈추기 전에 시작에서 막는다
+                return f"레이더 기준값을 회전 간격 {base.gap_ms or '모름'}ms로 쟀습니다(지금 {self.perception_source.cfg.radar_gap_ms}ms). 장치 › ESP32 › 레이더 기준값에서 다시 재세요"
         if self.real and self.mode != "real":  # 작업은 주 팔(실제)에서 돈다. 다른 방식은 설계서가 나중으로 미뤘다
             return "자동 작업은 실행 방식이 '실제만'일 때 씁니다"
         if self.real and self._real_blocked():
@@ -1040,6 +1189,7 @@ class Backend:
             timings = self.arm.set_params(changes)
             if self.real:  # 설정 객체는 같이 쓰고 속도만 따로 있다
                 self.sim.set_speed(self.arm.speed)
+            self._reconnect_keys |= {k for k, t in timings.items() if t == "reconnect"}
             return None, timings
         except ValueError as e:
             return str(e), {}
@@ -1053,7 +1203,9 @@ class Backend:
 
     def load_preset(self, name: str) -> str | None:
         try:
+            before = {k: v["value"] for k, v in self.arm.get_params().items() if v["timing"] == "reconnect"}
             self.arm.load_preset(name)
+            self._reconnect_keys |= {k for k, v in self.arm.get_params().items() if k in before and v["value"] != before[k]}
             if self.real:
                 self.sim.set_speed(self.arm.speed)
         except (ValueError, FileNotFoundError) as e:
@@ -1235,7 +1387,7 @@ class Backend:
         status = repeat_status(Path(self.runs_root), cal_id)
         if not status["passed"]:
             return None
-        old, _ = find_calibration(cal_id, Path(self.real.config_dir))  # 엔진처럼 LeRobot 캐시를 먼저 본다: 표와 실제로 덮어쓰는 기준이 같다
+        old, _ = find_calibration(cal_id, Path(self.real.config_dir))  # 엔진과 같은 레포 파일 하나(LeRobot도 calibration_dir로 읽는다)
         return compare(old, status["median"])
 
     def calibration_save(self, confirm: str, out=print) -> tuple[bool, str | None]:

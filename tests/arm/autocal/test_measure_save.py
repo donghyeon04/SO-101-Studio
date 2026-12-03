@@ -207,7 +207,7 @@ class SaveBus:
 
 @pytest.fixture
 def paths(tmp_path):
-    return SimpleNamespace(cache=tmp_path / "cache" / f"{CAL_ID}.json", repo=tmp_path / "config" / "calibration" / f"{CAL_ID}.json", runs=tmp_path / "runs")
+    return SimpleNamespace(repo=tmp_path / "config" / "calibration" / f"{CAL_ID}.json", runs=tmp_path / "runs")
 
 
 def passing_report(reference, **kw):
@@ -219,19 +219,17 @@ def old_motor_cal(reference):
     return {n: MotorCalibration(c["id"], 0, c["homing_offset"] + 5, c["range_min"], c["range_max"]) for n, c in reference.items()}
 
 
-def test_save_writes_eeprom_both_files_and_a_backup(reference, paths):
-    for p in (paths.cache, paths.repo):
-        p.parent.mkdir(parents=True)
-        p.write_text('{"old": true}', encoding="utf-8")
+def test_save_writes_eeprom_one_file_and_a_backup(reference, paths):
+    paths.repo.parent.mkdir(parents=True)
+    paths.repo.write_text('{"old": true}', encoding="utf-8")
     bus = SaveBus({n: c["id"] for n, c in reference.items()}, old_motor_cal(reference))
     said: list[str] = []
-    record = save_calibration(bus, passing_report(reference), cache_path=paths.cache, repo_path=paths.repo, runs_dir=paths.runs, now=datetime(2026, 11, 4, 9, 30), out=said.append)
+    record = save_calibration(bus, passing_report(reference), repo_path=paths.repo, runs_dir=paths.runs, now=datetime(2026, 11, 4, 9, 30), out=said.append)
     backup = paths.repo.parent / f"{CAL_ID}.20261104-0930.bak.json"
     assert backup.read_text(encoding="utf-8") == '{"old": true}' and record["backup"] == str(backup)  # 이전 파일을 남겼다
     assert bus.torque_off == 1 and {n: (c.homing_offset, c.range_min, c.range_max) for n, c in bus.eeprom.items()} == {n: (c["homing_offset"], c["range_min"], c["range_max"]) for n, c in reference.items()}
-    for p in (paths.cache, paths.repo):
-        saved = json.loads(p.read_text(encoding="utf-8"))
-        assert saved["shoulder_pan"] == {k: reference["shoulder_pan"][k] for k in ("id", "drive_mode", "homing_offset", "range_min", "range_max")}
+    saved = json.loads(paths.repo.read_text(encoding="utf-8"))
+    assert saved["shoulder_pan"] == {k: reference["shoulder_pan"][k] for k in ("id", "drive_mode", "homing_offset", "range_min", "range_max")}
     assert json.loads((paths.runs / f"autocal-save-{CAL_ID}.json").read_text(encoding="utf-8"))["saved_at"] == "2026-11-04T09:30:00"
     assert abs(record["physical_limits_deg_suggestion"]["shoulder_pan"][1] - range_deg(reference["shoulder_pan"]) / 2) < 0.1
     text = "\n".join(said)
@@ -242,14 +240,14 @@ def test_save_refuses_a_measurement_that_did_not_pass(reference, paths):
     bus = SaveBus({n: c["id"] for n, c in reference.items()}, old_motor_cal(reference))
     for bad in (passing_report(reference, passed=False), passing_report(reference, passed=False, has_old=False)):
         with pytest.raises(AutoCalibrationError, match="합격하지 않았다"):
-            save_calibration(bus, bad, cache_path=paths.cache, repo_path=paths.repo, runs_dir=paths.runs)
-    assert bus.writes == 0 and not paths.repo.exists() and not paths.cache.exists()  # 아무것도 쓰지 않았다
+            save_calibration(bus, bad, repo_path=paths.repo, runs_dir=paths.runs)
+    assert bus.writes == 0 and not paths.repo.exists() and not paths.repo.exists()  # 아무것도 쓰지 않았다
 
 
 def test_save_checks_servo_ids(reference, paths):
     bus = SaveBus({n: c["id"] + 10 for n, c in reference.items()}, old_motor_cal(reference))
     with pytest.raises(AutoCalibrationError, match="서보 ID"):
-        save_calibration(bus, passing_report(reference), cache_path=paths.cache, repo_path=paths.repo, runs_dir=paths.runs)
+        save_calibration(bus, passing_report(reference), repo_path=paths.repo, runs_dir=paths.runs)
     assert bus.writes == 0
 
 
@@ -257,9 +255,9 @@ def test_save_rolls_back_when_the_eeprom_does_not_take_the_values(reference, pat
     old = old_motor_cal(reference)
     bus = SaveBus({n: c["id"] for n, c in reference.items()}, old, drop=True)
     with pytest.raises(AutoCalibrationError, match="다시 읽은 값과 다르다"):
-        save_calibration(bus, passing_report(reference), cache_path=paths.cache, repo_path=paths.repo, runs_dir=paths.runs)
+        save_calibration(bus, passing_report(reference), repo_path=paths.repo, runs_dir=paths.runs)
     assert bus.writes == 2 and bus.eeprom == old  # 이전 값으로 되돌리려고 한 번 더 썼다
-    assert not paths.cache.exists() and not paths.repo.exists() and not (paths.runs / f"autocal-save-{CAL_ID}.json").exists()
+    assert not paths.repo.exists() and not paths.repo.exists() and not (paths.runs / f"autocal-save-{CAL_ID}.json").exists()
 
 
 def test_latest_measure_picks_this_arm_and_refuses_stale_results(tmp_path):
@@ -307,12 +305,12 @@ def test_cli_rejects_sim_and_bad_flag_combinations(paths):
 def test_cli_measure_only_asks_first_then_measures(reference, paths, monkeypatch):
     arm = eeprom_arm()
     prompts: list[str] = []
-    paths.cache.parent.mkdir(parents=True)
-    paths.cache.write_text(json.dumps({n: dict(c) for n, c in reference.items()}), encoding="utf-8")
+    paths.repo.parent.mkdir(parents=True)
+    paths.repo.write_text(json.dumps({n: dict(c) for n, c in reference.items()}), encoding="utf-8")
     said: list[str] = []
     real = acli.measure_only
     monkeypatch.setattr(acli, "measure_only", lambda *a, **k: real(*a, **k, clock=arm.clock, sleep=arm.sleep))
-    code = acli.run_calibrate(args(), CFG, input_fn=lambda p: prompts.append(p) or "", out=said.append, opener=opener_for(arm, paths.cache), now=lambda: datetime(2026, 11, 4, 9, 0), config_dir=paths.repo.parent.parent, runs_dir=paths.runs)
+    code = acli.run_calibrate(args(), CFG, input_fn=lambda p: prompts.append(p) or "", out=said.append, opener=opener_for(arm, paths.repo), now=lambda: datetime(2026, 11, 4, 9, 0), config_dir=paths.repo.parent.parent, runs_dir=paths.runs)
     text = "\n".join(said)
     assert code == 0 and len(prompts) == 1 and all(w in text for w in ("클램프", "반경 50cm", "전원 스위치", "홈 자세가 아니라", "아래로 늘어진 쉬는 자세"))  # 안내를 띄우고 Enter를 받았다
     assert (paths.runs / "20261104-090000-autocal" / "measure.json").is_file() and "합격" in text
@@ -323,7 +321,7 @@ def test_cli_save_without_a_measurement_fails_and_with_one_writes(reference, pat
     said: list[str] = []
     bus = SaveBus({n: c["id"] for n, c in reference.items()}, old_motor_cal(reference))
     bus.disconnect = lambda disable_torque=True: None
-    opener = opener_for(bus, paths.cache)
+    opener = opener_for(bus, paths.repo)
     monkeypatch.setattr("so101_studio.doctor.doctor", lambda **k: {"checks": [{"name": "캘리브레이션 대조", "state": "ok", "text": "6개 서보가 파일과 같다", "fix": ""}]})
     code = acli.run_calibrate(args(auto=False, measure_only=False, save=True), CFG, input_fn=lambda _: "", out=said.append, opener=opener, config_dir=paths.repo.parent.parent, runs_dir=paths.runs)
     assert code == 1 and "측정 결과가 없다" in "\n".join(said) and bus.writes == 0  # 측정 없이는 저장하지 않는다
@@ -357,8 +355,8 @@ def test_doctor_shows_the_last_autocal_save(reference, tmp_path, monkeypatch):
 
 def _measure_once_setup(reference, paths, monkeypatch):
     arm = eeprom_arm()
-    paths.cache.parent.mkdir(parents=True)
-    paths.cache.write_text(json.dumps({n: dict(c) for n, c in reference.items()}), encoding="utf-8")
+    paths.repo.parent.mkdir(parents=True)
+    paths.repo.write_text(json.dumps({n: dict(c) for n, c in reference.items()}), encoding="utf-8")
     real = acli.measure_only
     monkeypatch.setattr(acli, "measure_only", lambda *a, **k: real(*a, **k, clock=arm.clock, sleep=arm.sleep))
     return arm
@@ -368,7 +366,7 @@ def test_measure_once_returns_the_report_with_run_dir_and_progress_lines(referen
     """REQ-052: GUI 마법사가 부르는 공개 함수. 입력을 기다리지 않고, 보고서에 run_dir를 더하고, 관절을 시작할 때 진행 한 줄을 낸다."""
     arm = _measure_once_setup(reference, paths, monkeypatch)
     said: list[str] = []
-    report = acli.measure_once(CFG, out=said.append, opener=opener_for(arm, paths.cache), now=lambda: datetime(2026, 11, 4, 9, 0), config_dir=paths.repo.parent.parent, runs_dir=paths.runs)
+    report = acli.measure_once(CFG, out=said.append, opener=opener_for(arm, paths.repo), now=lambda: datetime(2026, 11, 4, 9, 0), config_dir=paths.repo.parent.parent, runs_dir=paths.runs)
     assert report["kind"] == "autocal-measure" and report["passed"] and report["run_dir"] == str(paths.runs / "20261104-090000-autocal")
     assert (paths.runs / "20261104-090000-autocal" / "measure.json").is_file()
     assert any(line.startswith("측정 중(") for line in said) and "합격" in "\n".join(said)
@@ -384,7 +382,7 @@ def test_measure_once_stop_ends_with_autocalibration_error_and_restores_register
         return calls["n"] >= 5  # 몇 틱 움직인 뒤 중단 버튼
 
     with pytest.raises(AutoCalibrationError, match="중단했습니다"):
-        acli.measure_once(CFG, stop=stop, opener=opener_for(arm, paths.cache), now=lambda: datetime(2026, 11, 4, 9, 0), config_dir=paths.repo.parent.parent, runs_dir=paths.runs)
+        acli.measure_once(CFG, stop=stop, opener=opener_for(arm, paths.repo), now=lambda: datetime(2026, 11, 4, 9, 0), config_dir=paths.repo.parent.parent, runs_dir=paths.runs)
     assert calls["n"] >= 5
     assert_untouched(arm)  # 되돌린 뒤 EEPROM·캘리브레이션 레지스터가 처음 그대로
     assert not (paths.runs / "20261104-090000-autocal" / "measure.json").exists()  # 보고서는 남기지 않는다

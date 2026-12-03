@@ -31,11 +31,10 @@ def parallel_cfg(tmp: Path, extra: str = ""):
 
 
 def test_new_table_values_and_bin_zone():
-    assert WS.table_mm == {"x": 425, "y": 375} and (WS.base.x_mm, WS.base.y_mm, WS.base.yaw_deg) == (215.2, 21.4, 90)
-    assert load_robot("config/robot.yaml").table_z_mm == -2.9
+    assert WS.table_mm == {"x": 425, "y": 375} and (WS.base.x_mm, WS.base.y_mm, WS.base.yaw_deg) == (212.7, 21.7, 90)
     assert BIN == {"type": "bin", "x_mm": 355, "y_mm": 80, "w_mm": 110, "h_mm": 110, "wall_mm": 25}
     assert WS.zone_slots("right") is None  # 통은 칸을 고르지 않는다
-    assert math.hypot(BIN["x_mm"] - WS.base.x_mm, BIN["y_mm"] - WS.base.y_mm) == pytest.approx(151.6, abs=0.1)
+    assert math.hypot(BIN["x_mm"] - WS.base.x_mm, BIN["y_mm"] - WS.base.y_mm) == pytest.approx(153.8, abs=0.1)  # 결정 0077 5항
     (x, y, r), = WS.ignore_zones()  # 레이더 무시 원: 반 대각선 + 벽 + safety_margin_mm
     assert (x, y) == (355, 80) and r == pytest.approx(math.hypot(55, 55) + 25 + WS.safety_margin_mm)
 

@@ -48,12 +48,12 @@ def test_set_rejects_keys_that_need_raw_arm_data(r1_run):
 
 
 def test_check_table(tmp_path):
-    cfg, clk, esp, arm = build([Box(300, 170, 0)], model=None, reach=None)
+    cfg, clk, esp, arm = build([Box(300, 190, 0)], model=None, reach=None)
     src = make_source(cfg, clk, esp, arm, tmp_path)
     run = truth.TruthRun("A1", cfg, sim=True, root=tmp_path)
     src.record_dir = run.dir
     do_check(src, arm, src.scan().objects[0])
-    run.add([truth.obj(300, 170, 0, 30, 100, 40)], src.saved)
+    run.add([truth.obj(300, 190, 0, 30, 100, 40)], src.saved)
     [row] = truth_report.check_rows(run.dir)
     s = truth_report.check_summary([row])
     assert row["status"] == "ok" and s["measured"] == 1 and s["angle_n"] == 1 and s["median"] < 15

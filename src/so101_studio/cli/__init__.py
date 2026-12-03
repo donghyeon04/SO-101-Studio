@@ -89,75 +89,47 @@ def run_task(svc: ArmService, a) -> str:
 
 def run_checktest(svc: ArmService, a) -> None:
     """checktest a1 (ultrasonic-spec 8.6): 정답 가까운 후보에서 CHECK만 12회. checktest a0 (8.7): S1 막대 하나로 같은 후보 CHECK 5회, 센서 오프셋 고칠 값.
-    --sim이면 묻지 않고 가상 ESP32에 물체를 놓는다."""
-    from ..perception.ultrasonic.model import Box, load_config
-    from ..perception.ultrasonic.truth import TruthRun
+    --sim이면 묻지 않고 가상 ESP32에 물체를 놓는다. 검사·기록·실행은 service/check_test.run_check_test(GUI와 같이 쓴다), 여기는 사람에게 묻는 place만."""
+    from ..perception.ultrasonic.model import Box
     from ..service import ultrasonic
-    from ..service.check_test import (
-        A0_N,
-        A1_N,
-        a0_plan,
-        a0_summary,
-        a1_plan,
-        a1_summary,
-        run_a1,
-    )
-    from ..service.studio import Studio
+    from ..service.check_test import A1_N, parse_obj, run_check_test
 
     sub = a.values[0] if a.values else None
     if sub not in ("a0", "a1"):
         sys.exit("checktest: 하위 명령은 a0·a1뿐이다 (so101 checktest a0 | a1)")
-    text = a.obj or {"a0": "10x10x40", "a1": "40x80x40"}[sub]  # 하위 명령별 기본을 높이 검사보다 먼저
     try:
-        obj = tuple(float(x) for x in text.lower().split("x"))
-        assert len(obj) == 3
-    except (ValueError, AssertionError):
-        sys.exit("--obj는 폭x길이x높이(mm), 예: 40x80x40")
-    limit = load_config().check.max_object_height_mm
-    if obj[2] > limit:  # 확인 높이가 max_object_height_mm + clearance_mm로 고정이라 더 높은 물체에 닿는다
-        sys.exit(f"--obj 높이 {obj[2]:g}mm가 check.max_object_height_mm({limit:g})보다 크다: 센서가 물체에 닿는다")
-    if sub == "a0":
-        if obj[0] != obj[1]:
-            sys.exit(f"checktest a0: 막대는 폭 = 길이여야 한다(--obj {text}). 예: 10x10x40")
-        if any(getattr(a, k, None) is not None for k in ("seed", "offset", "reps")):
-            print("checktest a0: --seed·--offset·--reps는 쓰지 않는다(무시)")
+        parse_obj(sub, a.obj)  # 팔을 건드리기 전에 거절한다
+    except ValueError as e:
+        sys.exit(str(e))
+    if sub == "a0" and any(getattr(a, k, None) is not None for k in ("seed", "offset", "reps")):
+        print("checktest a0: --seed·--offset·--reps는 쓰지 않는다(무시)")
     svc.enable_torque()
     src = ultrasonic.make_ultrasonic_source(svc, sim=a.sim, port=a.us_port)  # 모듈에서 찾는다(시험이 감싼 함수를 넣는다)
-    st = Studio(svc, src)
-    run = TruthRun(sub.upper(), src.cfg, sim=a.sim, note=a.note)
-    src.record_dir = run.dir
+    kept = {}
 
-    if sub == "a0":
-        kept = {}
-
-        def place0(item):  # 첫 회에만 묻고(--sim은 첫 회에만 놓고) 2~5회는 그 정답을 그대로 쓴다
-            if "t" in kept:
-                return kept["t"]
-            t = item["truth"]
-            if a.sim:
-                src.esp.boxes = [Box(t["x_mm"], t["y_mm"], 0.0, t["width_mm"], t["length_mm"], t["height_mm"])]
-            else:
-                print(f"막대를 {item['spot']} ({t['x_mm']}, {t['y_mm']})에 세우고 손을 뺀 뒤 Enter")
-                while True:
-                    s = input('(다르게 세웠으면 "x y", q = 끝) ').strip()
-                    if s.lower() == "q":
-                        return None
-                    if not s:
-                        break
-                    try:
-                        x, y = (float(v) for v in s.split())
-                    except ValueError:
-                        print("  x y 두 값을 띄어 쓴다")
-                        continue
-                    t = {**t, "x_mm": x, "y_mm": y}
+    def place0(item):  # 첫 회에만 묻고(--sim은 첫 회에만 놓고) 2~5회는 그 정답을 그대로 쓴다
+        if "t" in kept:
+            return kept["t"]
+        t = item["truth"]
+        if a.sim:
+            src.esp.boxes = [Box(t["x_mm"], t["y_mm"], 0.0, t["width_mm"], t["length_mm"], t["height_mm"])]
+        else:
+            print(f"막대를 {item['spot']} ({t['x_mm']}, {t['y_mm']})에 세우고 손을 뺀 뒤 Enter")
+            while True:
+                s = input('(다르게 세웠으면 "x y", q = 끝) ').strip()
+                if s.lower() == "q":
+                    return None
+                if not s:
                     break
-            kept["t"] = t
-            return t
-
-        res = run_a1(svc, st.task, src, run, place0, a0_plan(obj), per_rep=A0_N)
-        print(a0_summary(res, src.cfg, src.arm_origin))
-        print(f"기록: {run.dir}")
-        return
+                try:
+                    x, y = (float(v) for v in s.split())
+                except ValueError:
+                    print("  x y 두 값을 띄어 쓴다")
+                    continue
+                t = {**t, "x_mm": x, "y_mm": y}
+                break
+        kept["t"] = t
+        return t
 
     def place(item):
         t = item["truth"]
@@ -178,9 +150,10 @@ def run_checktest(svc: ArmService, a) -> None:
                 continue
             return {**t, "x_mm": x, "y_mm": y, "angle_deg": None if t["angle_deg"] is None else ang % 180}
 
-    res = run_a1(svc, st.task, src, run, place, a1_plan(0 if a.seed is None else a.seed, 30.0 if a.offset is None else a.offset, obj, a.reps or 1))
-    print(a1_summary(res))
-    print(f"기록: {run.dir}")
+    r = run_check_test(svc, src, sub, place0 if sub == "a0" else place, obj_text=a.obj, sim=a.sim, note=a.note,
+                       seed=0 if a.seed is None else a.seed, offset=30.0 if a.offset is None else a.offset, reps=a.reps or 1)
+    print(r["summary"])
+    print(f"기록: {r['dir']}")
 
 
 GRIPPER_NAMES = {"parallel": "병렬", "single_jaw": "단동식", None: "모름"}
@@ -234,7 +207,7 @@ def main(argv=None) -> None:
     ap.add_argument("--no-probe", action="store_true", help="doctor: 포트를 열지 않고 목록만 본다")
     ap.add_argument("--auto", action="store_true", help="calibrate: 자동 캘리브레이션(--measure-only와 함께)")
     ap.add_argument("--measure-only", action="store_true", help="calibrate --auto: 서보 EEPROM에 쓰지 않고 측정만 해 기존 캘리브레이션과 비교")
-    ap.add_argument("--save", action="store_true", help="calibrate: 합격한 측정 결과를 EEPROM·LeRobot 캐시·config/calibration에 저장")
+    ap.add_argument("--save", action="store_true", help="calibrate: 합격한 측정 결과를 EEPROM과 config/calibration 파일에 저장")
     ap.add_argument("--from", dest="from_file", help="calibrate --save: 저장할 측정 결과 파일(기본: 가장 최근 runs/*/measure.json)")
     ap.add_argument("--verify-zero", action="store_true", help="calibrate: 속도 20%%로 전 관절을 0°로 보내고 실물과 3D의 0° 자세를 사람이 확인하면 팔 파일에 calibration_checked를 기록")
     ap.add_argument("--velocity", type=int, default=200, help="calibrate --auto: 끝단 찾기 속도(steps/s, 기본 200)")

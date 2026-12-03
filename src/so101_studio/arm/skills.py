@@ -274,7 +274,7 @@ class Skills:
         up = self._line_rolled(replace(q_grasp, gripper=v_end), top, d)  # 들기: 수직 상승
         if down is None or up is None or not self._path_ok([JointState(*pt) for pt in (*down.pts, *up.pts)], skip=(obj.x_mm, obj.y_mm)):
             return None
-        closing = self._closing_path(JointState(*down.pts[-1]), obj, 0.0, False, v0, v_end, go, gap_end)  # 병렬: 그리퍼 축만
+        closing = self._grasp_close(JointState(*down.pts[-1]), obj, 0.0, False, v0, v_end, go, gap_end)  # 병렬: 그리퍼 축만. 들기(up) 검사는 gc − 10 그대로(쥔 동안 턱은 물체 폭)
         ap = {"beta": beta, "phi": round(phi, 2), "gamma": round(gamma, 2), "face": face, "pick_az_deg": round(az, 2)}
         return SimpleNamespace(ap=ap, d=d, t=t, gap_c=gc, gap0=go, v0=v0, v_end=v_end, q_hover=q_app, q_grasp=q_grasp, down=down, closing=closing)
 
@@ -419,7 +419,9 @@ class Skills:
         return self.gripper.hand_pose(ox, oy, yaw_t, v, tilt_ok, tip_z, tilt_scale)
 
     def _close_until_contact(self, traj) -> tuple[bool, MotionResult]:
-        """경로를 실행하다가 그리퍼가 명령보다 앞서 멈추면(물체에 닿음) 그 자리에서 정지한다."""
+        """경로를 실행하다가 그리퍼가 명령보다 앞서 멈추면(물체에 닿음) 그 자리에서 정지한다. grip_detect stall(병렬)은 _close_until_stall."""
+        if self.cfg.grip_detect == "stall":
+            return self._close_until_stall(traj)
         lo = self.cfg.joint_limits_deg["gripper"][0]
         h, count, contact = self.ctl.execute(traj), 0, False
         self.ctl.grasp_closing = True  # 집기 닫기의 접촉은 아래가 판단한다(막힘 감지가 그리퍼를 먼저 고정하지 않게, 결정 0059)
@@ -442,11 +444,65 @@ class Skills:
                 self.ctl._emit("pick_late_contact", "INFO", "ARM-PICK-LATE-CONTACT", {"lag_units": round(float(lag), 2), "threshold": self.cfg.contact_lag_units})
         return contact, r
 
+    def _close_until_stall(self, traj) -> tuple[bool, MotionResult]:
+        """병렬 집기 감지(6.6, 결정 0078): lo까지 미는 경로를 실행하고, 경로가 끝나도 멈춤·끝 도착·시간 초과 가운데 하나가 올 때까지 읽는다.
+        끝나면 정지 -> wait_idle -> 조임 한계 hold -> 명령 lo 고정 -> 0.15초. 판정(폭)은 pick이 한다. 돌려주는 contact는 '세 끝 가운데 하나로 끝났다'이다(사용자 정지·fault면 False)."""
+        cfg, clock = self.cfg, self.ctl.clock
+        lo = cfg.joint_limits_deg["gripper"][0]
+        h, n, prev, ended = self.ctl.execute(traj), 0, None, False
+        self.ctl.grasp_closing = True
+        t0 = clock.now()
+        while h.result is None or h.result.status == "ok":
+            clock.sleep(0.04)
+            a = self._q().gripper
+            if a <= lo + cfg.grip_stall_lead_units:  # 끝 도착: 빈손이 끝까지 닫혔다
+                ended = True
+                break
+            lead = a - self.ctl._last.gripper > cfg.grip_stall_lead_units  # 명령이 실제보다 닫힌 쪽(닫기 시작 순간은 같아 세지 않는다)
+            n = n + 1 if lead and prev is not None and abs(a - prev) < cfg.grip_stall_units else 0
+            prev = a
+            if n >= cfg.grip_stall_n:  # 멈춤
+                ended = True
+                break
+            if (el := clock.now() - t0) > traj.duration_s + cfg.grip_close_margin_s:
+                ended = True
+                self.ctl._emit("pick_close_timeout", "WARN", "ARM-PICK-CLOSE-TIMEOUT", {"elapsed_s": round(el, 2), "closed_mm": round(self._gap_mm(a), 1)})
+                break
+        if ended:
+            self.ctl.stop()
+        r = h.wait()
+        self.ctl.wait_idle()
+        self.ctl.grasp_closing, self.ctl._blocked_until = False, 0.0
+        if ended:
+            self._set_grip_torque(cfg.gripper_hold_torque)  # 300은 Overload_Torque 25% 위라 먼저 내린다
+            self.ctl.hold_gripper(max(self._q().gripper - cfg.grip_preload_units, lo))  # 멈춘 자리 + 예압에 고정(결정 0081: lo로 계속 밀면 로보나인 가이드 봉이 빠졌다)
+            clock.sleep(0.15)
+        return ended, r
+
+    def _grip_verdict(self, w: float, W: float, G: float) -> str | None:
+        """병렬 판정 표(6.6, 위 줄부터 처음 맞는 줄): None = 쥔 것, 아니면 ARM-PICK-NO-GRIP의 reason. W 0 = 모름."""
+        cfg = self.cfg
+        if w <= cfg.grip_empty_mm:
+            return "empty"
+        if W > 0:
+            if w > W + cfg.grip_width_out_mm:
+                return "on_top"
+            return None if w >= W - cfg.grip_width_in_mm else "short"
+        return "on_top" if w > G - cfg.grip_min_close_mm else None
+
     def _closing_path(self, q_start: JointState, obj, yaw_t: float, tilt_ok: bool, v0: float, v_end: float, gap0: float, gap_end: float, tip_z: float | None = None,
                       duration_s: float | None = None, tilt_scale=(1.0, 1.0)):
         """닫으면서 두 턱 끝의 중간점이 물체 중심에 머물게 손을 같이 보내는 경로(열 때도 같은 경로). 구현은 그리퍼에 있다."""
         tip_z = (self.cfg.table_z_mm + self.cfg.grasp_height_mm) if tip_z is None else tip_z
         return self.gripper.closing_path(q_start, obj, yaw_t, tilt_ok, v0, v_end, gap0, gap_end, tip_z, 1.0 if duration_s is not None else self._gripper_speed(), duration_s, tilt_scale)
+
+    def _grasp_close(self, q_start: JointState, obj, yaw_t: float, tilt_ok: bool, v0: float, v_end: float, gap0: float, gap_end: float, tip_z: float | None = None):
+        """집기 닫기 경로. grip_detect stall(병렬, 결정 0078)이면 끝은 lo(gap_min)이고 속도는 gripper_speed_pct와 상관없이 100%다(멈춤 문턱이 속도에 묶여 있다)."""
+        if self.cfg.grip_detect != "stall":
+            return self._closing_path(q_start, obj, yaw_t, tilt_ok, v0, v_end, gap0, gap_end, tip_z)
+        lo = self.cfg.joint_limits_deg["gripper"][0]  # 끝 = 관절 한계 하한 lo(폭 표 최솟값 아래로 명령하지 않는다: 쥔 뒤 hold_gripper(lo)와 같은 값)
+        tip_z = (self.cfg.table_z_mm + self.cfg.grasp_height_mm) if tip_z is None else tip_z
+        return self.gripper.closing_path(q_start, obj, yaw_t, tilt_ok, v0, lo, gap0, self._gap_mm(lo), tip_z, 1.0, None)
 
     def _grasp_height(self, obj: DetectedObject, gap0: float, v0: float, tilt_ok: bool) -> tuple[float, str | None]:
         """집을 때 낮은 턱 끝의 작업대 면 위 높이 t와 거부 이유. 물체 높이를 모르면(height_mm 0)나 폭을 모르면 설정값.
@@ -504,7 +560,7 @@ class Skills:
         down = self._line(q_open, grasp) if self.kin.ik(grasp, q_open) is not None else None
         if down is None:
             return fail
-        closing = self._closing_path(JointState(*down.pts[-1]), replace(obj, x_mm=ox, y_mm=oy), yaw, tilt_ok, v0, v_end, gap0, gap_end, tip_z)
+        closing = self._grasp_close(JointState(*down.pts[-1]), replace(obj, x_mm=ox, y_mm=oy), yaw, tilt_ok, v0, v_end, gap0, gap_end, tip_z)
         if closing is None:
             return fail
         return SimpleNamespace(gap0=gap0, gap_end=gap_end, v0=v0, v_end=v_end, t=t, q_hover=q_hover, down=down, closing=closing)
@@ -591,7 +647,20 @@ class Skills:
         if r.status not in ("ok", "stopped"):
             self._restore_grip_torque()
             return r
-        if contact:  # 쥠 확인(6.6): 접촉으로 멈췄어도 턱이 벌린 폭에서 거의 닫히지 못했으면 윗면에 얹힌 것이다. 접촉이 없을 때와 같이 처리한다
+        stall = self.cfg.grip_detect == "stall"
+        if contact and stall:  # 병렬 집기 감지(6.6, 결정 0078): 멈춘 턱 폭 w로 판정. 기울인/auto 접근은 W = 무는 치수 gc, G = appr.gap0
+            W, G = (appr.gap_c, appr.gap0) if appr is not None else (float(obj.width_mm), plan.gap0)
+            w = self._gap_mm(self._q().gripper)
+            why = self._grip_verdict(w, W, G)
+            contact = why is None
+            widths = {"open_mm": round(G, 1), "closed_mm": round(w, 1)}
+            self.last_pick_info.update(contact=contact, closed_mm=widths["closed_mm"])
+            if contact:
+                self.ctl._emit("pick_grip", "INFO", "ARM-PICK-GRIP", {**widths, "width_mm": round(W, 1)})
+            else:
+                self.last_pick_info.update(no_grip=True, reason=why, **widths)
+                self.ctl._emit("pick_no_grip", "WARN", "ARM-PICK-NO-GRIP", {**widths, "reason": why})
+        elif contact:  # 쥠 확인(6.6): 접촉으로 멈췄어도 턱이 벌린 폭에서 거의 닫히지 못했으면 윗면에 얹힌 것이다. 접촉이 없을 때와 같이 처리한다
             opened, closed = self._gap_mm(v0), self._gap_mm(self._q().gripper)
             if closed > opened - self.cfg.grip_min_close_mm:
                 contact = False
@@ -605,10 +674,12 @@ class Skills:
             near = min(self.known_objects, key=lambda o: math.hypot(o[0] - obj.x_mm, o[1] - obj.y_mm), default=None)  # 집었다: 가장 가까운 한 항목만 장애물에서 뺀다(붙어 있는 이웃은 남긴다). GUI 자동 실행은 집는 물체까지 알려 준다. no_object·집기 실패면 그대로 둔다
             if near is not None and math.hypot(near[0] - obj.x_mm, near[1] - obj.y_mm) <= 40.0:
                 self.known_objects.remove(near)
-            self.ctl.hold_gripper(max(lo_g, self._q().gripper - self.cfg.grip_preload_units))
-            self._set_grip_torque(self.cfg.gripper_hold_torque)
+            if not stall:  # 병렬은 _close_until_stall이 이미 멈춘 자리 + 예압·조임 한계 hold로 두었다(결정 0081)
+                self.ctl.hold_gripper(max(lo_g, self._q().gripper - self.cfg.grip_preload_units))
+                self._set_grip_torque(self.cfg.gripper_hold_torque)
             self._hold(obj)
         else:
+            self.ctl.hold_gripper(self._q().gripper)  # 조임 한계를 원래 값으로 되돌리기 전에 명령을 지금 위치로(병렬은 명령이 lo 쪽이라 빈 턱을 원래 한계로 끝까지 민다, 결정 0081 6)
             self._restore_grip_torque()
         d = appr.d if appr is not None else 0.0  # 기운 접근은 같은 β·φ로 든다(fk의 pitch·yaw로 다시 만들면 손목이 돈다, 6.6.1)
         here = self.kin.fk(self._rolled(self._q(), -d))

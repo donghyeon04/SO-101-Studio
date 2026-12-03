@@ -36,14 +36,14 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0"/>
       <geometry>
-        <mesh filename="assets/base_mount_h0.stl"/><!-- 결정 0067(H-2): 하드웨어 담당 CAD "로봇팔 몸통 브라켓 결합부"의 J1 받침(base_link 좌표, J1 모터 밑면 z 24mm 아래만). 옛 base_so101_v2 대신 -->
+        <mesh filename="assets/base_mount_h0.stl"/><!-- 결정 0077(H-2, 0067 대체): 최종 STEP "로봇팔 몸통"의 J1 받침(base_link 좌표, 작업대 z 24mm = J1 모터 밑면 아래만, 판 위 고정판 포함). 옛 base_so101_v2 대신 -->
       </geometry>
       <material name="3d_printed"/>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
       <geometry>
-        <mesh filename="assets/base_mount_h0.stl"/><!-- 결정 0067(H-2): 하드웨어 담당 CAD "로봇팔 몸통 브라켓 결합부"의 J1 받침(base_link 좌표, J1 모터 밑면 z 24mm 아래만). 옛 base_so101_v2 대신 -->
+        <mesh filename="assets/base_mount_h0.stl"/><!-- 결정 0077(H-2, 0067 대체): 최종 STEP "로봇팔 몸통"의 J1 받침(base_link 좌표, 작업대 z 24mm = J1 모터 밑면 아래만, 판 위 고정판 포함). 옛 base_so101_v2 대신 -->
       </geometry>
     </collision>
     <!-- Part sts3215_03a_v1 -->

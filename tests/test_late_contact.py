@@ -1,5 +1,6 @@
 """실물 2-2(11-13): 쥐었는데 닫는 동안 지연이 문턱(4)에 못 미쳐(3.9) contact false -> no_object로 올라가 접근 높이에서 열어 떨어뜨림."""
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -9,6 +10,7 @@ from so101_studio.core.types import DetectedObject
 from so101_studio.service.arm_service import ArmService
 
 CFG = load_robot("config/robot.yaml", arm="so101_follower_01") if __import__("pathlib").Path("config/arms/so101_follower_01.yaml").exists() else load_robot("config/robot.yaml")
+CFG = replace(CFG, grip_detect="lag")  # 지연 판정 경로를 본다(병렬 기본 stall은 tests/test_grip_stall.py, 결정 0078)
 WS = load_workspace("tests/workspace_600x400.yaml")
 OBJ = DetectedObject("b", 300, 200, 0, 58, 58, 1.0, "manual", 39)
 

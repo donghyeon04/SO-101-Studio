@@ -7,15 +7,13 @@ from pathlib import Path
 
 import yaml
 
-HF_CACHE = Path.home() / ".cache/huggingface/lerobot/calibration/robots/so_follower"
+REPO_CAL_DIR = Path(__file__).resolve().parents[3] / "config" / "calibration"  # LeRobot에 넘기는 절대 경로(결정 0085). 홈의 HF 캐시는 읽지도 쓰지도 않는다
 
 
 def find_calibration(calibration_id: str, config_dir: Path) -> tuple[dict | None, str]:
-    """lerobot이 쓰는 캘리브레이션 파일(HF 캐시)을 먼저, 없으면 레포 사본(config/calibration)."""
-    for p in (HF_CACHE / f"{calibration_id}.json", config_dir / "calibration" / f"{calibration_id}.json"):
-        if p.exists():
-            return json.loads(p.read_text(encoding="utf-8")), str(p)
-    return None, ""
+    """레포의 캘리브레이션 파일(config/calibration). LeRobot도 calibration_dir로 같은 파일을 읽으므로 파일은 하나다."""
+    p = config_dir / "calibration" / f"{calibration_id}.json"
+    return (json.loads(p.read_text(encoding="utf-8")), str(p)) if p.exists() else (None, "")
 
 
 def calibration_sha256(cal: dict) -> str:

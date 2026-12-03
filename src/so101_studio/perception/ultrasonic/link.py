@@ -48,6 +48,13 @@ class SerialTransport:
         self._ser.close()
 
 
+def open_transport(port: str, baud: int = 921600):
+    """팔이 같은 ESP32 포트를 이미 중계로 열었으면 그 포트를 공유하고(결정 0082), 아니면 새로 연다."""
+    from ...arm.esp_bridge import shared
+
+    return shared(port) or SerialTransport(port, baud)
+
+
 class Link:
     LOST_S = 1.0  # 데이터를 기다리는데 이만큼 조용하면 끊김(결정 0031과 같은 처리)
 

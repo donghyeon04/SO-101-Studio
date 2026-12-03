@@ -27,13 +27,13 @@ def test_sim_r1_writes_truth_paired_with_scans(tmp_path, monkeypatch, capsys):
 
 
 def test_check_record_paired(tmp_path):
-    cfg, clk, esp, arm = build([Box(300, 170, 0)], model=None, reach=None)
+    cfg, clk, esp, arm = build([Box(300, 190, 0)], model=None, reach=None)
     src = make_source(cfg, clk, esp, arm, tmp_path)
     run = truth.TruthRun("A1", cfg, sim=True, root=tmp_path)
     src.record_dir = run.dir
     cand = src.scan().objects[0]
     obj, _, _ = do_check(src, arm, cand)
-    run.add([truth.obj(300, 170, 0, 30, 100, 40)], src.saved)
+    run.add([truth.obj(300, 190, 0, 30, 100, 40)], src.saved)
     run.close()
     run.close()  # 두 번 불러도 한 줄
     assert len(truth.index(tmp_path)) == 1
@@ -52,7 +52,7 @@ def test_empty_run_not_indexed(tmp_path):
 
 
 def test_no_record_dir_writes_nothing(tmp_path):
-    cfg, clk, esp, arm = build([Box(300, 170, 0)], model=None, reach=None)
+    cfg, clk, esp, arm = build([Box(300, 190, 0)], model=None, reach=None)
     src = make_source(cfg, clk, esp, arm, tmp_path)
     do_check(src, arm, src.scan().objects[0])
     assert src.saved == [] and sorted(f.name for f in tmp_path.iterdir()) == ["baseline.json"]

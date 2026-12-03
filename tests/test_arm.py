@@ -111,6 +111,34 @@ def connect_with(monkeypatch, bus):
     return d
 
 
+def test_connect_gives_lerobot_the_repo_calibration_dir(monkeypatch):
+    """결정 0085: LeRobot은 홈의 HF 캐시가 아니라 레포 config/calibration의 절대 경로를 읽는다."""
+    from types import SimpleNamespace
+
+    from so101_studio.arm import driver as drv
+    from so101_studio.core.calibration import REPO_CAL_DIR
+
+    seen = {}
+    monkeypatch.setattr(drv, "SO101FollowerConfig", lambda **k: seen.update(k) or k)
+    monkeypatch.setattr(drv, "SO101Follower", lambda cfg: SimpleNamespace(bus=ConnectBus([1]), is_calibrated=True))
+    monkeypatch.setattr(drv.time, "sleep", lambda _s: None)
+    drv.ArmDriver({"p": 16, "i": 0, "d": 32}, {}, 10, 25).connect("COMX", "arm")
+    assert seen["calibration_dir"] == REPO_CAL_DIR and REPO_CAL_DIR.is_absolute() and REPO_CAL_DIR.name == "calibration"
+
+
+def test_find_calibration_reads_the_repo_file_even_if_an_old_cache_file_exists(tmp_path, monkeypatch):
+    from so101_studio.core import calibration
+
+    old = tmp_path / "home" / ".cache/huggingface/lerobot/calibration/robots/so_follower"
+    old.mkdir(parents=True)
+    (old / "arm.json").write_text('{"old": 1}', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    (tmp_path / "config" / "calibration").mkdir(parents=True)
+    (tmp_path / "config" / "calibration" / "arm.json").write_text('{"repo": 1}', encoding="utf-8")
+    cal, path = calibration.find_calibration("arm", tmp_path / "config")
+    assert cal == {"repo": 1} and path.endswith("arm.json") and "home" not in path
+
 def test_connect_with_torque_on_never_writes_torque_or_lock(monkeypatch):
     bus = ConnectBus([1])  # 토크가 켜져 있다: 설정값이 다르면 PID·가속만 쓴다
     d = connect_with(monkeypatch, bus)

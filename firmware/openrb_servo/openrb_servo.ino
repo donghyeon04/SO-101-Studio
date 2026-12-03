@@ -13,7 +13,7 @@ const uint8_t DXL_ID = 1;
 const float DXL_PROTOCOL = 2.0;
 const uint32_t DXL_BAUD = 57600;     // XL330 출하 값. 바꿨다면 여기도 같이
 const uint32_t LINK_BAUD = 115200;   // esp32_scanner.ino의 DXL_BAUD와 같게
-const int32_t ZERO_TICKS = 2048;     // 서보 90°(정면)에 해당하는 XL330 눈금 (4096/회전). 조립 뒤 B4에서 맞춘다
+const int32_t ZERO_TICKS = 3072;     // 서보 90°(정면)에 해당하는 XL330 눈금 (4096/회전). 3072: 실제 조립(2026-12-02 데모 슬라이더 180°)에서 눈금 2048이 아니라 3072에서 센서가 팔 쪽을 봤다
 const int DIR = 1;                   // +1 / -1: 눈금 증가 방향이 서보 각도 증가 방향인지
 const uint32_t PROFILE_VEL_UNITS = 400;      // 0.229rpm 단위 -> 약 92rpm(550°/s). 4° 이동이 33ms 간격 안에 끝나는 값, B4로 고친다
 const uint32_t PROFILE_ACC_UNITS = 0;    // 0 = 제한 없음

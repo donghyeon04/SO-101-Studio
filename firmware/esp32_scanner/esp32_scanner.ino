@@ -5,14 +5,24 @@
 // 측정 줄의 "us"는 그 측정의 트리거 시각(µs)이다. 팔 위치와 맞출 때 메아리 왕복의 절반(최대 약 3.5ms)이 더해진다.
 #include <Arduino.h>
 
-const char *FW = "0.3";
-const int TRIG_R = 25, ECHO_R = 26;  // 레이더
-const int TRIG_A = 32, ECHO_A = 33;  // 팔
+const char *FW = "0.5";  // 0.5: 팔 Feetech 버스 UART1 중계(bus·bx, 결정 0082)
+// 0.4: 핀을 실제 배선에 맞춤
+//  // 0.4: 핀을 실제 배선(하드웨어 담당 브링업 패키지 2026-11-30)에 맞춤
+const int TRIG_R = 25, ECHO_R = 32;  // 레이더(모터 쪽 센서). 실제 배선 기준(0.3까지는 ECHO 26)
+const int TRIG_A = 18, ECHO_A = 19;  // 팔(로봇팔 쪽 센서). 실제 배선 기준(0.3까지는 32/33)
 const int SERVO_PIN = 13;
 const int SERVO_MIN_US = 500, SERVO_MAX_US = 2400;  // MG90S 펄스 폭
 const int DXL_RX = 16, DXL_TX = 17;  // UART2 (OpenRB-150 Serial2의 TX/RX와 교차, GND 공통, 둘 다 3.3V)
 const uint32_t DXL_BAUD = 115200;
+const int BUS_RX = 21, BUS_TX = 22;  // UART1: ESP32 RX=GPIO21 <- Waveshare TX, ESP32 TX=GPIO22 -> Waveshare RX. 실물 PING 6/6 응답으로 확인(12-02). 배선표의 "D22/D21"은 ESP32 쪽 TX/RX 이름이었다. GND 공통, 3.3V
+const uint32_t BUS_TIMEOUT_US = 8000, BUS_SILENCE_MS = 1000;  // 응답 대기, PC 침묵 감시
 const uint32_t SERVO_START_MS = 100;  // 회전 시작 때 서보가 시작 각도까지 가는 시간
+
+SemaphoreHandle_t outMu, busMu;  // outMu: USB 출력 한 줄씩(수신 태스크와 loop가 섞지 않게), busMu: UART1 한 번에 한 요청
+struct OutLock { OutLock() { xSemaphoreTakeRecursive(outMu, portMAX_DELAY); } ~OutLock() { xSemaphoreGiveRecursive(outMu); } };
+QueueHandle_t cmdQ;  // 수신 태스크 -> loop (버스가 아닌 명령 줄)
+volatile bool busOpen = false;  // 두 태스크가 본다
+volatile uint32_t busLastMs = 0;
 
 static inline bool reached(uint32_t now, uint32_t t) { return (int32_t)(now - t) >= 0; }
 
@@ -55,6 +65,7 @@ void servoWrite(int deg) { if (useDxl) servoWriteDxl(deg); else servoWritePwm(de
 // OpenRB가 보낸 줄을 읽어 마지막 실제 각도를 갱신한다. 오류 줄이면 PC에 알린다.
 void pollDxl() {
   if (!useDxl) return;
+  OutLock _o;
   while (Serial2.available()) {
     char c = Serial2.read();
     if (c != '\n') { if (c != '\r' && dxlBuf.length() < 30) dxlBuf += c; continue; }
@@ -101,6 +112,7 @@ int ping(char k, uint32_t maxMm, uint32_t &trigUs) {
 }
 
 void emitMeasure(char k, int mm, uint32_t us, int angle, bool hasAngle, bool hasAng = false, float ang = 0) {
+  OutLock _o;
   Serial.print("{\"t\":\""); Serial.print(k); Serial.print("\"");
   if (k == 'r') { Serial.print(",\"a\":"); if (hasAngle) Serial.print(angle); else Serial.print("null"); }
   if (hasAng) { Serial.print(",\"ang\":"); Serial.print(ang, 1); }  // 읽은 실제 각도(dxl만, 측정 직전 값)
@@ -139,6 +151,7 @@ String str(const String &s, const char *key) {
 }
 
 void sweepEnd() {
+  OutLock _o;
   Serial.print("{\"t\":\"end\",\"dir\":"); Serial.print(swDir); Serial.print(",\"us\":"); Serial.print(micros()); Serial.println("}");
   if (swBounce) { swDir = -swDir; swAngle = swDir < 0 ? swLast : swFrom; }
   else {  // 시작 각도로 크게 되돌아간다: 도착할 때까지 측정을 미룬다(MG90S 60°당 약 0.1초에 여유)
@@ -150,6 +163,7 @@ void sweepEnd() {
 }
 
 void handle(const String &line) {
+  OutLock _o;
   String cmd = str(line, "cmd");
   uint32_t now = millis();
   if (cmd == "hello") {
@@ -200,21 +214,123 @@ void handle(const String &line) {
   }
 }
 
+
+// ---- 팔 버스 중계 (결정 0082) ----
+// 규약: ultrasonic-spec.md 7절. {"cmd":"bus","op":"open|hb|close"}, {"cmd":"bx","q":N,"tx":"<hex>"} -> {"t":"bx","q":N,"rx":"<hex>"}.
+int hexv(char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
+int unhex(const String &h, uint8_t *out, int max) {
+  int n = min((int)h.length() / 2, max);
+  for (int i = 0; i < n; i++) out[i] = hexv(h[2 * i]) * 16 + hexv(h[2 * i + 1]);
+  return n;
+}
+void busErr(const char *e, long q) { OutLock _o; Serial.print("{\"t\":\"bus\",\"err\":\""); Serial.print(e); Serial.print("\",\"q\":"); Serial.print(q); Serial.println("}"); }
+
+// 거름: FF FF, ID 1~6 또는 0xFE, PING·READ·WRITE·SYNC_READ·SYNC_WRITE만, ID(5)·baud(6) 레지스터 쓰기 거부. 맞으면 true.
+bool busAllowed(const uint8_t *p, int n) {
+  if (n < 6 || p[0] != 0xFF || p[1] != 0xFF || p[3] + 4 != n) return false;
+  uint8_t id = p[2], inst = p[4];
+  if (!((id >= 1 && id <= 6) || id == 0xFE)) return false;
+  const uint8_t *a = p + 5; int pl = n - 6;  // 파라미터
+  if (inst == 1) return true;
+  if (inst == 2) return pl == 2;
+  if (inst == 3) return pl >= 2 && !(a[0] <= 6 && a[0] + (pl - 1) > 5);
+  if (inst == 0x82) { if (pl < 3) return false; for (int i = 2; i < pl; i++) if (a[i] < 1 || a[i] > 6) return false; return true; }
+  if (inst == 0x83) {
+    if (pl < 2 || a[1] < 1) return false;
+    int e = a[1] + 1;
+    if ((pl - 2) % e) return false;
+    for (int i = 2; i < pl; i += e) if (a[i] < 1 || a[i] > 6 || (a[0] <= 6 && a[0] + a[1] > 5)) return false;
+    return true;
+  }
+  return false;
+}
+// 이 요청에 서보가 보낼 응답 바이트 수(0이면 응답 없음)
+int busExpect(const uint8_t *p) {
+  if (p[2] == 0xFE && p[4] != 0x82) return 0;
+  switch (p[4]) { case 1: case 3: return 6; case 2: return 6 + p[6]; case 0x82: return (p[3] - 4) * (6 + p[6]); default: return 0; }
+}
+// 보내고 기대 길이까지(또는 8ms) 받는다. busMu를 쥔 채 부른다.
+int busTx(const uint8_t *p, int n, uint8_t *rx, int rxMax) {
+  while (Serial1.available()) Serial1.read();
+  Serial1.write(p, n); Serial1.flush();
+  int want = min(busExpect(p), rxMax), rn = 0;
+  uint32_t t0 = micros();
+  while (rn < want && micros() - t0 < BUS_TIMEOUT_US) { if (Serial1.available()) rx[rn++] = Serial1.read(); }
+  return rn;
+}
+uint8_t busSum(const uint8_t *p, int n) { uint8_t s = 0; for (int i = 2; i < n - 1; i++) s += p[i]; return ~s; }
+// 침묵 감시: 서보 1~6의 현재 위치(56)를 목표(42)로 써 그 자리에 세운다. 토크는 건드리지 않는다.
+void busHold() {
+  for (uint8_t id = 1; id <= 6; id++) {
+    uint8_t rd[8] = {0xFF, 0xFF, id, 4, 2, 56, 2, 0}, rx[8], wr[9] = {0xFF, 0xFF, id, 5, 3, 42, 0, 0, 0};
+    rd[7] = busSum(rd, 8);
+    if (busTx(rd, 8, rx, 8) < 8) continue;
+    wr[6] = rx[5]; wr[7] = rx[6]; wr[8] = busSum(wr, 9);
+    busTx(wr, 9, rx, 8);
+  }
+}
+void handleBus(const String &line) {
+  String cmd = str(line, "cmd");
+  long q = num(line, "q", 0);
+  if (cmd == "bus") {
+    String op = str(line, "op");
+    xSemaphoreTake(busMu, portMAX_DELAY);
+    if (op == "open") {
+      Serial1.end(); Serial1.begin(num(line, "baud", 1000000), SERIAL_8N1, BUS_RX, BUS_TX);
+      busLastMs = millis(); busOpen = true;  // 순서 중요: loop의 침묵 검사가 옛 busLastMs로 바로 닫지 않게
+      OutLock _o; Serial.println("{\"t\":\"bus\",\"ok\":true}");
+    } else if (op == "hb") busLastMs = millis();
+    else if (op == "close") busOpen = false;
+    xSemaphoreGive(busMu);
+    return;
+  }
+  uint8_t tx[120], rx[256];
+  int n = unhex(str(line, "tx"), tx, 120);
+  if (!busOpen) return busErr("closed", q);
+  if (!busAllowed(tx, n)) return busErr("deny", q);
+  xSemaphoreTake(busMu, portMAX_DELAY);
+  busLastMs = millis();
+  int want = busExpect(tx), rn = busTx(tx, n, rx, 256);
+  xSemaphoreGive(busMu);
+  if (want == 0) return;  // 응답이 없는 명령(방송·SYNC_WRITE)
+  static const char *H = "0123456789abcdef";
+  String out = "{\"t\":\"bx\",\"q\":" + String(q) + ",\"rx\":\"";
+  for (int i = 0; i < rn; i++) { out += H[rx[i] >> 4]; out += H[rx[i] & 15]; }
+  out += "\"}";
+  OutLock _o; Serial.println(out);
+}
+// USB 수신 콜백(별도 태스크): bus·bx 줄은 여기서 바로 처리해 loop의 pulseIn 대기에 안 막히게 하고, 나머지는 loop로 넘긴다.
+String rxBuf;
+void onUsbRx() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n') {
+      String cmd = str(rxBuf, "cmd");
+      if (cmd == "bus" || cmd == "bx") handleBus(rxBuf);
+      else { String *s = new String(rxBuf); if (xQueueSend(cmdQ, &s, 0) != pdTRUE) delete s; }
+      rxBuf = "";
+    } else if (c != '\r' && rxBuf.length() < 600) rxBuf += c;
+  }
+}
+
 void setup() {
   Serial.begin(921600);
+  outMu = xSemaphoreCreateRecursiveMutex(); busMu = xSemaphoreCreateMutex(); cmdQ = xQueueCreate(16, sizeof(String *));
+  Serial.onReceive(onUsbRx);
   pinMode(TRIG_R, OUTPUT); pinMode(ECHO_R, INPUT);
   pinMode(TRIG_A, OUTPUT); pinMode(ECHO_A, INPUT);
   ledcAttach(SERVO_PIN, 50, 14);
   servoWrite(90);  // 대기 자세(정면)
 }
 
-String buf;
 void loop() {
   pollDxl();
-  while (Serial.available()) {
-    char c = Serial.read();
-    if (c == '\n') { handle(buf); buf = ""; }
-    else if (c != '\r' && buf.length() < 200) buf += c;
+  String *s;
+  while (xQueueReceive(cmdQ, &s, 0) == pdTRUE) { handle(*s); delete s; }
+  if (busOpen && millis() - busLastMs > BUS_SILENCE_MS) {  // PC가 사라졌다: 그 자리에 세우고 닫는다. PC가 open을 다시 보내야 풀린다
+    xSemaphoreTake(busMu, portMAX_DELAY);
+    if (busOpen && millis() - busLastMs > BUS_SILENCE_MS) { busOpen = false; busHold(); busErr("closed", 0); }  // 잠금 안에서 다시 확인
+    xSemaphoreGive(busMu);
   }
   uint32_t now = millis();
   if (!reached(now, lastPingMs + gapMs) || !reached(now, notBeforeMs)) return;

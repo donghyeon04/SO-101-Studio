@@ -130,6 +130,12 @@ class ArmService:
         self.port = port or self.cfg.port  # 연결한 포트(진단 linkwatch가 같은 포트를 쓴다)
         self.logger = RunLogger(self.log_root, proc=self.proc) if self.log_root else None  # 연결 때 쓰는 레지스터도 기록하려고 먼저 연다
         self.driver.event_sink = self._driver_event
+        # 무거운 읽기(URDF 1.7초, 메시)를 버스를 열기 전에 한다: ESP32 중계(결정 0082)의 침묵 감시는 1.0초라 파이썬이 멈추면 버스가 닫힌다
+        if self.kin is None:
+            self.kin = Kinematics(self.cfg.urdf, self.ws.base, self.cfg.joint_limits_deg)
+        c = self.collision
+        if c is None or (c.table_z_mm, c.z_floor_mm, c.self_clear_mm) != (self.cfg.table_z_mm, self.cfg.tip_floor_mm, self.cfg.self_clear_mm):  # 다시 연결로 바뀐 설정을 적용한다(메쉬는 URDF마다 공유라 다시 만들어도 싸다)
+            self.collision = SceneCollision(self.kin, self.cfg.urdf, self.ws, self.cfg.table_z_mm, self.cfg.tip_floor_mm, self.cfg.self_clear_mm)
         try:
             self.driver.connect(port or self.cfg.port, self.cfg.calibration_id)
         except Exception as e:  # noqa: BLE001 포트 없음, 응답 없는 모터 등 원인을 메시지로 돌려준다
@@ -138,12 +144,8 @@ class ArmService:
                 self.logger.close()
                 self.logger = None
             return False, str(e)
-        if self.kin is None:  # 다시 연결할 때 URDF를 또 읽으면 파이썬이 1.7초 멈춘다(감시 한계 1초): 한 번 만든 것을 쓴다
-            self.kin = Kinematics(self.cfg.urdf, self.ws.base, self.cfg.joint_limits_deg)
         self.safety = Safety(self.cfg.joint_limits_deg, self.ws, self.kin, z_floor_mm=self.cfg.tip_floor_mm,
                              table_z_mm=self.cfg.table_z_mm, physical_limits=self.cfg.physical_limits_deg)
-        if self.collision is None:  # URDF 메쉬는 한 번만 읽는다(재연결 때 또 읽지 않는다)
-            self.collision = SceneCollision(self.kin, self.cfg.urdf, self.ws, self.cfg.table_z_mm, self.cfg.tip_floor_mm, self.cfg.self_clear_mm)
         self.collision.set_scene(self.scene, self.ws)
         self.safety.collision = self.collision
         self.ctl = MotionController(self.driver, self.kin, self.safety, self.cfg.control_hz, clock=self._clock)

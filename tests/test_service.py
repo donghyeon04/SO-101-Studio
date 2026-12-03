@@ -1,4 +1,5 @@
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -30,6 +31,30 @@ def test_connect_failure_is_reported_not_raised():
     ok, msg = ArmService(Broken(), CFG, WS).connect()
     assert not ok and "COM9" in msg
 
+
+def test_connect_reads_heavy_files_before_opening_the_bus():
+    """ESP32 중계의 침묵 감시(1초)가 URDF·메시 읽기(파이썬 정지)에 버스를 닫지 않게, 무거운 읽기는 driver.connect 앞에서 끝난다(결정 0082)."""
+    seen = {}
+
+    class Spy(SimDriver):
+        def connect(self, *a, **k):
+            seen["kin"], seen["collision"] = svc.kin is not None, svc.collision is not None
+            super().connect(*a, **k)
+
+    svc = ArmService(Spy(CFG.poses["home"]), CFG, WS)
+    ok, _ = svc.connect()
+    assert ok and seen == {"kin": True, "collision": True}
+
+
+def test_reconnect_rebuilds_collision_when_table_z_or_floor_changed():
+    """다시 연결하면 바뀐 table_z_mm·tip_floor_mm이 충돌 모형에 반영되고, 안 바뀌었으면 같은 객체를 쓴다."""
+    svc = ArmService(SimDriver(CFG.poses["home"]), CFG, WS)
+    assert svc.connect()[0]
+    first = svc.collision
+    assert svc.connect()[0] and svc.collision is first
+    svc.cfg = replace(CFG, table_z_mm=CFG.table_z_mm - 30, tip_floor_mm=CFG.tip_floor_mm + 1)
+    assert svc.connect()[0]
+    assert svc.collision is not first and (svc.collision.table_z_mm, svc.collision.z_floor_mm) == (CFG.table_z_mm - 30, CFG.tip_floor_mm + 1)
 
 def test_status_has_tool_pose_and_health(svc):
     st = svc.status()

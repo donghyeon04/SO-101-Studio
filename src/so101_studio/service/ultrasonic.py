@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ..perception.ultrasonic.benchmark import random_layout
 from ..perception.ultrasonic.fake_esp32 import FakeESP32
-from ..perception.ultrasonic.link import Link, SerialTransport
+from ..perception.ultrasonic.link import Link, open_transport
 from ..perception.ultrasonic.model import load_config
 from ..perception.ultrasonic.source import UltrasonicSource
 from ..task.trail import PoseTrail
@@ -41,7 +41,7 @@ def make_ultrasonic_source(arm, *, sim: bool, port: str | None = None, radar: di
         port = port or cfg.port
         if port in (None, "auto"):
             raise SystemExit("초음파 포트를 모른다: --us-port COMx 로 지정한다")
-        return UltrasonicSource(Link(SerialTransport(port, cfg.baud)), cfg)  # 배출 구역(ignore_zones)은 TaskRunner가 실행을 시작할 때 넘긴다 (REQ-045)
+        return UltrasonicSource(Link(open_transport(port, cfg.baud)), cfg)  # 배출 구역(ignore_zones)은 TaskRunner가 실행을 시작할 때 넘긴다 (REQ-045)
     boxes = boxes if boxes is not None else random_layout(random.Random("demo-None-0"), "show80")  # 시연 배치 규칙(반경 150~220, REQ-102)
     trail, clk = PoseTrail(arm), arm.clock  # 팔 자세 기록(PoseTrail)이 팔 시계로 남으므로 레이더도 같은 시계(8.9)
     arm.trail = trail  # TaskRunner가 이 기록에 팔 자세를 남긴다

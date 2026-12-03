@@ -5,6 +5,7 @@ import logging
 import math
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ from viser.extras import ViserUrdf
 from ..arm.kinematics import ARM_JOINTS, PAN_AXIS_X_MM, VALUE_TO_Q
 from ..core.frames import robot_to_table
 from . import theme
+from .mat import draw as draw_mat
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8081
@@ -49,10 +51,15 @@ def table_hit(origin, direction) -> tuple[float, float] | None:
     return (origin[0] + t * direction[0]) * 1000, (origin[1] + t * direction[1]) * 1000
 
 
-def urdf_cfg(q, names, width_mm=None) -> np.ndarray:
+@lru_cache(maxsize=4)
+def _mat_image(w_mm: float, h_mm: float) -> np.ndarray:
+    return np.asarray(draw_mat(float(w_mm), float(h_mm), 80))
+
+
+def urdf_cfg(q, names, width_mm=None, offsets_deg=None) -> np.ndarray:
     """JointState(도, 그리퍼는 값)를 URDF 관절값으로. names는 URDF의 관절 순서.
     width_mm([[값, 폭 mm], ...])를 주면 병렬 그리퍼(REQ-041): gripper는 직선 관절이라 +폭/2(m), gripper_left는 -폭/2."""
-    out = {j: math.radians(getattr(q, j)) for j in ARM_JOINTS}
+    out = {j: math.radians(getattr(q, j) + (offsets_deg or {}).get(j, 0.0)) for j in ARM_JOINTS}  # offsets_deg: 3D 표시에만 더하는 보정(설정 display_offsets_deg)
     if width_mm:
         pts = sorted(width_mm)
         half = float(np.interp(q.gripper, [p[0] for p in pts], [p[1] for p in pts])) / 2000.0
@@ -161,6 +168,7 @@ class Scene3D:
         self.server.gui.main_panel.dock_right()  # 떠 있는 창은 3D 칸이 좁아지면(조그 패널을 열 때) 다시 펼쳐져 팔을 가린다: 오른쪽 띠로 붙여 접는다
         self.server.gui.main_panel.minimize()  # 조작은 NiceGUI 쪽에서 한다. 이 패널은 3D를 가리기만 한다
         self._kin, self._table_z = kin, cfg.table_z_mm
+        self._disp_offsets = getattr(cfg, "display_offsets_deg", {})
         self._width_mm = cfg.gripper_width_mm if getattr(cfg, "gripper", "single_jaw") == "parallel" else None  # 병렬 URDF는 그리퍼가 직선 관절
         self.layers = dict.fromkeys(LAYERS, True)  # 브라우저가 여럿이어도 3D는 하나라 함께 바뀐다
         self._preview_on = False
@@ -225,7 +233,7 @@ class Scene3D:
         """status_stream 콜백. 실제 팔과 툴 좌표축을 지금 자세로 옮긴다."""
         t = status.tool
         with self.server.atomic():
-            self._real.update_cfg(urdf_cfg(status.joints, self._names, self._width_mm))
+            self._real.update_cfg(urdf_cfg(status.joints, self._names, self._width_mm, self._disp_offsets))
             self._tool.position = (t.x_mm / 1000, t.y_mm / 1000, (t.z_mm - self._table_z) / 1000)
             self._tool.wxyz = tf.SO3.from_matrix(self._kin.tool_axes(status.joints)).wxyz
 
@@ -234,7 +242,7 @@ class Scene3D:
         self._preview_on = joints is not None
         self._preview_root.visible = self._preview_on and self.layers["preview"]
         if joints is not None:
-            self._preview.update_cfg(urdf_cfg(joints, self._names, self._width_mm))
+            self._preview.update_cfg(urdf_cfg(joints, self._names, self._width_mm, self._disp_offsets))
 
     def _draw_workspace(self, ws):
         """작업대·격자·배출 구역·로봇 좌표축을 그리고, 팔이 놓일 자리(URDF 원점)를 돌려준다. 같은 이름으로 다시 그리면 바뀐다."""
@@ -243,9 +251,9 @@ class Scene3D:
         table = scene.add_box(
             "/table", color=theme.rgb(theme.CARD), dimensions=(w, h, TABLE_T_M), position=(w / 2, h / 2, -TABLE_T_M / 2)
         )
-        grid = scene.add_grid(
-            "/grid", width=w, height=h, cell_size=0.05, section_size=0.1, position=(w / 2, h / 2, 0.0005),
-            cell_color=theme.rgb(theme.LINE), section_color=theme.rgb(theme.CONTROL_BORDER),
+        grid = scene.add_image(  # 판에 붙이는 좌표 시트(결정 0076, tools/table_mat.py)와 같은 그림
+            "/grid", _mat_image(ws.table_mm["x"], ws.table_mm["y"]), render_width=w, render_height=h, format="jpeg", jpeg_quality=92,
+            position=(w / 2, h / 2, 0.0005),
         )
         zones = [scene.add_box(f"/zones/{name}", color=theme.rgb(theme.OK), dimensions=(zone.get("w_mm", 80) / 1000, zone.get("h_mm", 80) / 1000, 0.001), opacity=0.35,
                                position=(zone["x_mm"] / 1000, zone["y_mm"] / 1000, 0.001)) for name, zone in ws.drop_zones.items()]

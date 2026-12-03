@@ -68,18 +68,14 @@ def _cal(offset, grip_min):
 def test_save_fixes_servos_1_to_5_of_the_other_gripper_file_and_forgets_its_check(tmp_path):
     cfg = load(tmp_path, "single_jaw", TABLE + 'calibration_checked:\n  arm_a_parallel:\n    date: "2026-11-01"\n    sha256: "p"\n')
     (tmp_path / "calibration").mkdir()
-    cache = tmp_path / "cache"
-    cache.mkdir()
     par = tmp_path / "calibration" / "arm_a_parallel.json"
     par.write_text(json.dumps(_cal(0, 1500)), encoding="utf-8")
-    (cache / "arm_a_parallel.json").write_text(json.dumps(_cal(0, 1500)), encoding="utf-8")
     measured = _cal(42, 1300)  # 단동식으로 잰 새 값: 서보 1~5 오프셋 42, 그리퍼 범위는 단동식 것
     said = []
-    changed = sync_other_grippers(cfg, measured, config_dir=tmp_path, cache_dir=cache, arm_file=tmp_path / "arms" / "arm_a.yaml",
+    changed = sync_other_grippers(cfg, measured, config_dir=tmp_path, arm_file=tmp_path / "arms" / "arm_a.yaml",
                                   now=datetime(2026, 11, 20, 9, 0), out=said.append)
     assert changed == ["arm_a_parallel"]
-    for p in (par, cache / "arm_a_parallel.json"):
-        new = json.loads(p.read_text(encoding="utf-8"))
-        assert all(new[n]["homing_offset"] == 42 for n in new if n != "gripper") and new["gripper"]["range_min"] == 1500  # 서보 6은 그 그리퍼 값
+    new = json.loads(par.read_text(encoding="utf-8"))
+    assert all(new[n]["homing_offset"] == 42 for n in new if n != "gripper") and new["gripper"]["range_min"] == 1500  # 서보 6은 그 그리퍼 값
     assert (tmp_path / "calibration" / "arm_a_parallel.20261120-0900.bak.json").is_file()
     assert "calibration_checked" not in (tmp_path / "arms" / "arm_a.yaml").read_text(encoding="utf-8")

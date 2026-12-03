@@ -139,7 +139,7 @@ def test_measure_only_shows_the_repetition_progress(tmp_path):
 
 # ---- --save: 반복 합격
 def _opener(base, tmp_path, with_old: bool):
-    cache = tmp_path / "cache" / f"{CAL_ID}.json"
+    cache = tmp_path / "config" / "calibration" / f"{CAL_ID}.json"  # 레포 파일 하나(결정 0085)
     old = {j: MotorCalibration(c["id"], 0, c["homing_offset"] + 40, c["range_min"] - 20, c["range_max"]) for j, c in base.items()}
     if with_old:
         cache.parent.mkdir(parents=True)
@@ -186,7 +186,7 @@ def test_repeat_pass_with_an_old_file_needs_a_typed_yes_and_saves_the_median(bas
 def test_anything_but_yes_saves_nothing(base, tmp_path, answer):
     code, bus, said, _, _cache = run_save(tmp_path, [answer], True, base)
     assert code == 1 and bus.writes == 0 and "yes가 아니라서 저장하지 않았다" in "\n".join(said)
-    assert not (tmp_path / "config" / "calibration").exists() and not (tmp_path / "runs" / f"autocal-save-{CAL_ID}.json").exists()
+    assert not list((tmp_path / "config" / "calibration").glob("*.bak.json")) and not (tmp_path / "runs" / f"autocal-save-{CAL_ID}.json").exists()
 
 
 def test_repeat_pass_without_an_old_file_asks_only_for_enter(base, tmp_path, monkeypatch):
@@ -293,7 +293,7 @@ def test_verify_zero_moves_at_20_percent_asks_a_human_and_records_the_hash(tmp_p
     rec = recs["test_arm"]  # id별 기록(그리퍼별 캘리브레이션, REQ-107)
     assert code == 0 and speeds == [20] and str(rec["date"]) == "2026-11-05" and rec["sha256"] == calibration_sha256(find_calibration("test_arm", conf)[0])
     q = svc.driver.read_joints()
-    assert (q.shoulder_pan, q.shoulder_lift, q.elbow_flex, q.wrist_flex, q.wrist_roll) == (0, 0, 0, 0, 0) and q.gripper == pytest.approx(verify.GRIPPER_ZERO)
+    assert (q.shoulder_pan, q.shoulder_lift, q.elbow_flex, q.wrist_flex, q.wrist_roll) == (0, 0, 0, 0, 0) and q.gripper == pytest.approx(svc.skills.gripper.width_to_value(0.0))  # 병렬(기본): 클램프 간격 0의 값(관절 한계 하한 1에서 잘림, REQ-128)
     text = "\n".join(said)
     assert "3D" in text and "URDF" in text and "클램프" in text and "전원 스위치" in text  # 실물과 3D 0° 자세를 비교하라는 안내
     assert "# 시험 팔" in arm_file.read_text(encoding="utf-8")  # 다른 줄과 주석은 그대로
@@ -429,3 +429,17 @@ def test_verify_zero_does_not_walk_back_when_the_move_was_refused_without_moving
     finally:
         svc.disconnect()
     assert result == {"recorded": False, "returned": None} and not any("돌아갔다" in line for line in said)
+
+
+def test_verify_zero_gripper_value_depends_on_the_gripper():
+    """REQ-128: URDF 그리퍼 관절이 0인 값. 단동식은 회전 관절 0°(q = -10 + 1.214 v -> 약 8.237), 병렬은 클램프 간격 0(폭 0의 값)."""
+    from so101_studio.arm.gripper import make_gripper
+    from so101_studio.arm.kinematics import Kinematics
+
+    ws = load_workspace("tests/workspace_600x400.yaml")
+    for name, want in (("single_jaw", 10.0 / 1.214), ("parallel", 1.0)):  # 병렬 폭 0 = 값 0이지만 관절 한계 하한(1) 아래로 보내지 않는다
+        cfg = load_robot("config/robot.yaml", gripper=name)
+        g = make_gripper(Kinematics(cfg.urdf, ws.base, cfg.joint_limits_deg), cfg)
+        assert g.zero_value == pytest.approx(want, abs=0.01), name
+    free = dataclasses.replace(cfg, joint_limits_deg={**cfg.joint_limits_deg, "gripper": [0.0, 100.0]})
+    assert make_gripper(None, free).zero_value == 0.0  # 하한이 0이면 값 0(꽉 닫힘)

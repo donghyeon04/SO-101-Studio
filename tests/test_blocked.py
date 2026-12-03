@@ -9,7 +9,7 @@ from so101_studio.core.config import load_robot, load_workspace
 from so101_studio.core.types import JointState
 from so101_studio.service.arm_service import ArmService
 
-CFG = load_robot("config/robot.yaml")
+CFG = replace(load_robot("config/robot.yaml"), table_z_mm=-2.9)  # 기하 시험은 실물 table_z(12-03 -32.9로 낮춤, 값은 계속 바뀐다)에 묶이지 않게 CAD 값 -2.9로 고정
 WS = load_workspace("tests/workspace_600x400.yaml")
 HOME = JointState(*CFG.poses["home"])
 
@@ -94,7 +94,7 @@ def test_above_50_percent_a_wall_is_not_judged_but_tracking_is_logged(tmp_path):
 @pytest.mark.slow
 def test_gripper_closing_on_something_stops_at_actual_plus_preload(tmp_path):
     """집기 밖의 닫기(gripper 명령)도 접촉으로 본다(결정 0033: 지금 위치 + 예압으로 멈춤)."""
-    s, ev = make(tmp_path, SimDriver(CFG.poses["home"], grip_block=30.0), speed=30)
+    s, ev = make(tmp_path, SimDriver(CFG.poses["home"], grip_block=40.0), speed=30)  # 막힘 문턱 blocked_grip_units(병렬 30)보다 깊게 막는다
     try:
         s.set_gripper(60.0)
         r = s.set_gripper(0.0)
@@ -103,7 +103,7 @@ def test_gripper_closing_on_something_stops_at_actual_plus_preload(tmp_path):
                 break
             time.sleep(0.05)
         assert r.status in ("stopped", "ok")
-        assert s.ctl.grip_hold == pytest.approx(30.0 - CFG.grip_preload_units)
+        assert s.ctl.grip_hold == pytest.approx(40.0 - CFG.grip_preload_units)
         assert blocked(ev)[0][2]["joint"] == "gripper" and blocked(ev)[0][2]["profile"] == "grip_close"
     finally:
         s.disconnect()

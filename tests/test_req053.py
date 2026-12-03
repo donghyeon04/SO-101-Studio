@@ -1,6 +1,7 @@
 """REQ-053 (arm-software-spec 11.3.3~11.3.4): 놓을 때도 두 턱이 수직에서 같은 각도로 벌어지는 대칭 V자. --sim 부분."""
 import itertools
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,7 +13,7 @@ from so101_studio.core.config import load_robot, load_workspace
 from so101_studio.core.types import DetectedObject, JointState
 from so101_studio.service.arm_service import ArmService
 
-CFG = load_robot("config/robot.yaml", gripper="single_jaw")  # 단동식 기하 시험 (REQ-098: 기본은 parallel)
+CFG = replace(load_robot("config/robot.yaml", gripper="single_jaw"), table_z_mm=-2.9)  # 단동식 기하 시험 (REQ-098: 기본은 parallel)
 
 
 @pytest.fixture(autouse=True)

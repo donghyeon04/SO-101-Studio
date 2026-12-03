@@ -10,6 +10,7 @@ pytest.importorskip("nicegui")
 from nicegui.testing import user_simulation
 
 from so101_studio.gui import app as gui_app
+from so101_studio.gui import theme
 from so101_studio.gui.sensors import ultrasonic_view as uv
 from so101_studio.perception.ultrasonic.model import Box, load_config
 
@@ -221,3 +222,22 @@ def test_active_log_follows_the_workspace_perception(backend, monkeypatch):
     assert uv.active_log(backend) is uv.demo_of(backend).log
     monkeypatch.setattr(backend, "perception_source", object())
     assert uv.active_log(backend) is backend.us_log
+
+
+def test_arm_height_map_has_no_path_lines_and_shades_by_height():
+    """gui-spec 12.11(사용자 결정 12-03): 팔 창은 경로 선 없이 높이 지도. 바닥 점과 물체 윗면 점은 색·크기가 다르고, 높을수록 진하다."""
+    snap = {"paths": [{"id": "us-1", "points_mm": [(0, 0), (100, 0)], "points": [(10, 10, 2), (20, 10, 30), (30, 10, 80)]}]}
+    svg = uv.arm_height_map(snap, 400, 20)
+    assert "<polyline" not in svg
+    floor, low, high = svg.split("/>")[:3]
+    assert 'r="2"' in floor and theme.MUTED in floor
+    assert theme.OK in low and theme.OK in high and 'fill-opacity="0.45"' in low and 'fill-opacity="1.0"' in high
+
+
+def test_floor_rays_split_hit_background_and_no_echo():
+    """바닥 원자료 창: 기준값보다 dip_mm 넘게 가까우면 감지(빨간 선), 기준값과 같으면 배경, 응답 없음은 점선."""
+    base = {"10": 300.0, "14": 300.0, "18": 300.0}
+    snap = {"sweep": {"angles": [10, 14, 18], "d": [300.0 - CFG.radar.dip_mm - 5, 300.0, None]}, "baseline": base}
+    svg = uv.floor_rays(CFG, snap, 400)
+    assert svg.count('class="ray-hit"') == 1 and svg.count('class="ray-bg"') == 1 and svg.count('class="ray-none"') == 1
+    assert uv.floor_class(CFG, None, 300) == "none" and uv.floor_class(CFG, 300, 300) == "background"

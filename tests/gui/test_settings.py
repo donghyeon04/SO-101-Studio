@@ -206,7 +206,7 @@ def test_page_highlights_changed_and_applies(clean):
         assert await _until(lambda: clean.owner is not None)
         await user.should_see("바로")
         await user.should_see("다음 동작부터")
-        await user.should_see("재시작")
+        await user.should_see("다시 연결")
         apply_button = _one(user, "param-apply")
         assert await _until(lambda: not apply_button.enabled)
         _one(user, "param-grasp_height_mm").meta.set(22)

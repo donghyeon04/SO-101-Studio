@@ -44,9 +44,9 @@ def a1_plan(seed: int = 0, offset_mm: float = 30.0, obj=(40, 80, 40), reps: int 
     return out
 
 
-def run_a1(svc, runner, src, run, place, plan, per_rep: int = A1_N) -> list[dict]:
+def run_a1(svc, runner, src, run, place, plan, per_rep: int = A1_N, out=print) -> list[dict]:
     """회마다 radar_clear → place(item)(정답 dict, None이면 끝) → check_candidate → run.add. aborted·radar_clear 실패면 멈춘다.
-    per_rep: 한 묶음 회 수(표시 n/per_rep, a0는 A0_N). 행에 결과 x_mm·y_mm·height_mm(ok 아니면 None)·truth_xy·truth_height_mm·cand_xy(8.7)."""
+    per_rep: 한 묶음 회 수(표시 n/per_rep, a0는 A0_N). 행에 결과 x_mm·y_mm·height_mm(ok 아니면 None)·truth_xy·truth_height_mm·cand_xy(8.7). out은 진행 글을 받는 곳(CLI print, GUI 로그)."""
     res = []
     try:
         for item in plan:
@@ -56,7 +56,7 @@ def run_a1(svc, runner, src, run, place, plan, per_rep: int = A1_N) -> list[dict
                    "cand_xy": (c.x_mm, c.y_mm)}
             if runner._wait_pose(True).status != "ok":
                 res.append({**row, "status": "radar_clear"})
-                print(f"  {item['n']}/{per_rep}: radar_clear 이동 실패, 멈춘다")
+                out(f"  {item['n']}/{per_rep}: radar_clear 이동 실패, 멈춘다")
                 break
             t = place(item)
             if t is None:
@@ -73,7 +73,7 @@ def run_a1(svc, runner, src, run, place, plan, per_rep: int = A1_N) -> list[dict
             res.append(row)
             err = "-" if math.isinf(row["err_mm"]) else f"{row['err_mm']:.1f}mm"
             ang = "-" if row["angle_ok"] is None else ("맞음" if row["angle_ok"] else "틀림")
-            print(f"  {item['n']}/{per_rep} {item['spot']}: {status}, 위치 오차 {err}, 방향 {ang}, 확인 {row['check_s']:.1f}초")
+            out(f"  {item['n']}/{per_rep} {item['spot']}: {status}, 위치 오차 {err}, 방향 {ang}, 확인 {row['check_s']:.1f}초")
             if status == "aborted":
                 break
     finally:
@@ -128,23 +128,74 @@ def a0_offsets(res: list[dict], cfg, origin) -> list[tuple[float, float, float]]
     return out
 
 
-def a0_summary(res: list[dict], cfg, origin) -> str:
-    """5회 모두 ok여야 계산. 성분별 중앙값·퍼짐(최대-최소). 퍼짐 x·y > 4 또는 z > 6이면 불안정(값 없음).
-    |중앙 x|·|중앙 y| <= 2, |중앙 z| <= 3이면 합격, 아니면 고칠 값(설정 + 중앙값, 0.1mm) 한 줄. 설정 파일은 쓰지 않는다."""
+def a0_result(res: list[dict], cfg, origin) -> dict:
+    """A0 숫자 결과(GUI가 [이 값 저장]에 쓴다): {state: incomplete|unstable|pass|fix, ok, median, spread, new_offset}.
+    5회 모두 ok여야 계산. 성분별 중앙값·퍼짐(최대-최소). 퍼짐 x·y > 4 또는 z > 6이면 unstable(값 없음).
+    |중앙 x|·|중앙 y| <= 2, |중앙 z| <= 3이면 pass, 아니면 fix + 고칠 값(설정 + 중앙값, 0.1mm) {x, y, z}."""
     ok = sum(r.get("status") == "ok" for r in res)
     if ok < A0_N:
-        return f"A0: 미완료(ok {ok}/{A0_N}회)"
+        return {"state": "incomplete", "ok": ok, "median": None, "spread": None, "new_offset": None}
     ds = a0_offsets(res, cfg, origin)
     med = [statistics.median(d[i] for d in ds) for i in range(3)]
     spread = [max(d[i] for d in ds) - min(d[i] for d in ds) for i in range(3)]
-    text = "δ 중앙 ({:+.1f}, {:+.1f}, {:+.1f})mm, 퍼짐 ({:.1f}, {:.1f}, {:.1f})mm".format(*med, *spread)
+    out = {"ok": ok, "median": med, "spread": spread, "new_offset": None}
     if spread[0] > 4 or spread[1] > 4 or spread[2] > 6:
-        return f"A0: 불안정(막대·브래킷 흔들림, 메아리 끊김)  {text}. 값을 내지 않는다"
+        return {**out, "state": "unstable"}
     if abs(med[0]) <= 2 and abs(med[1]) <= 2 and abs(med[2]) <= 3:
-        return f"A0: 합격: 지금 값 그대로  {text}"
+        return {**out, "state": "pass"}
     off = cfg.arm_sensor_offset_mm
     new = [round(v + m, 1) for v, m in zip((off.x, off.y, off.z), med, strict=True)]
-    return f"A0: 고칠 값  {text}\narm_sensor_offset_mm: {{x: {new[0]:g}, y: {new[1]:g}, z: {new[2]:g}}}"
+    return {**out, "state": "fix", "new_offset": {"x": new[0], "y": new[1], "z": new[2]}}
+
+
+def a0_summary(res: list[dict], cfg, origin) -> str:
+    """a0_result를 글로. 고칠 값은 설정 한 줄로 보여 주고 설정 파일은 쓰지 않는다(CLI. GUI는 a0_result로 저장한다)."""
+    r = a0_result(res, cfg, origin)
+    if r["state"] == "incomplete":
+        return f"A0: 미완료(ok {r['ok']}/{A0_N}회)"
+    text = "δ 중앙 ({:+.1f}, {:+.1f}, {:+.1f})mm, 퍼짐 ({:.1f}, {:.1f}, {:.1f})mm".format(*r["median"], *r["spread"])
+    if r["state"] == "unstable":
+        return f"A0: 불안정(막대·브래킷 흔들림, 메아리 끊김)  {text}. 값을 내지 않는다"
+    if r["state"] == "pass":
+        return f"A0: 합격: 지금 값 그대로  {text}"
+    n = r["new_offset"]
+    return f"A0: 고칠 값  {text}\narm_sensor_offset_mm: {{x: {n['x']:g}, y: {n['y']:g}, z: {n['z']:g}}}"
+
+
+def parse_obj(sub: str, text: str | None) -> tuple[float, float, float]:
+    """--obj 폭x길이x높이(mm). 형식·높이(확인 높이가 max_object_height_mm + clearance_mm로 고정이라 더 높은 물체에 닿는다)·A0 정사각 검사. 어긋나면 ValueError(메시지)."""
+    from ..perception.ultrasonic.model import load_config
+
+    text = text or {"a0": "10x10x40", "a1": "40x80x40"}[sub]  # 하위 명령별 기본을 높이 검사보다 먼저
+    try:
+        obj = tuple(float(x) for x in text.lower().split("x"))
+        assert len(obj) == 3
+    except (ValueError, AssertionError):
+        raise ValueError("--obj는 폭x길이x높이(mm), 예: 40x80x40") from None
+    limit = load_config().check.max_object_height_mm
+    if obj[2] > limit:
+        raise ValueError(f"--obj 높이 {obj[2]:g}mm가 check.max_object_height_mm({limit:g})보다 크다: 센서가 물체에 닿는다")
+    if sub == "a0" and obj[0] != obj[1]:
+        raise ValueError(f"checktest a0: 막대는 폭 = 길이여야 한다(--obj {text}). 예: 10x10x40")
+    return obj
+
+
+def run_check_test(svc, src, sub: str, place, *, obj_text: str | None = None, sim: bool = False, note: str = "", seed: int = 0, offset: float = 30.0,
+                   reps: int = 1, out=print) -> dict:
+    """CLI와 GUI가 같이 부르는 A0·A1 한 번(8.6·8.7): 검사 → TruthRun·record_dir → 이번 회용 Studio(svc, src)를 새로 만들어 run_a1.
+    place(item)는 사람(또는 sim) 몫: 정답 dict를 돌려주고 None이면 끝. 돌려주는 것 {res, summary, dir, a0(A0일 때만 a0_result)}. 검사에 걸리면 ValueError."""
+    from ..perception.ultrasonic.truth import TruthRun
+    from .studio import Studio
+
+    obj = parse_obj(sub, obj_text)
+    run = TruthRun(sub.upper(), src.cfg, sim=sim, note=note)
+    src.record_dir = run.dir
+    st = Studio(svc, src)
+    if sub == "a0":
+        res = run_a1(svc, st.task, src, run, place, a0_plan(obj), per_rep=A0_N, out=out)
+        return {"res": res, "summary": a0_summary(res, src.cfg, src.arm_origin), "dir": run.dir, "a0": a0_result(res, src.cfg, src.arm_origin)}
+    res = run_a1(svc, st.task, src, run, place, a1_plan(seed, offset, obj, reps), out=out)
+    return {"res": res, "summary": a1_summary(res), "dir": run.dir, "a0": None}
 
 
 def i1_layout(k: int) -> list[Box]:

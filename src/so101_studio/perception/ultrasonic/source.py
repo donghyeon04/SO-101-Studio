@@ -69,9 +69,10 @@ class UltrasonicSource:
         self.link.sync()
 
     def calibrate(self) -> dict:
-        """빈 작업대 3바퀴(정방향·역방향·정방향) 기준값."""
-        self._run_passes(3)
+        """빈 작업대 4바퀴(정·역·정·역) 기준값. 방향별 값과 합친 값을 저장한다(spec 5절 1)."""
+        self._run_passes(4)
         self.baseline = radar.make_baseline(self._passes)
+        self.baseline.gap_ms = self.cfg.radar_gap_ms  # 간격이 다르면 서보 지연이 달라 기준값이 안 맞는다(scan이 확인한다)
         self.baseline.save(self.baseline_path)
         self.begin_cycle()
         return {"angles": len(self.baseline.d), "unstable": sorted(self.baseline.unstable)}
@@ -82,10 +83,12 @@ class UltrasonicSource:
             if not self.baseline_path.exists():
                 raise RuntimeError("기준값이 없다: calibrate()를 먼저 부른다")
             self.baseline = radar.Baseline.load(self.baseline_path)
+        self._check_baseline_gap()
         if self._prefetching:  # T5: 놓는 동안 돌려 둔 바퀴를 합친다
-            self._wait(lambda: len(self._passes) >= self.cfg.radar.prefetch_sweeps, self.cfg.radar.prefetch_sweeps * 2 + 2)
+            self._wait(lambda: len(self._passes) >= self.cfg.radar.prefetch_sweeps, self._sweep_timeout(self.cfg.radar.prefetch_sweeps))
             self._prefetching = False
             self.link.expect(False)
+            self._gap(self.cfg.ping_gap_ms)
         else:
             self._run_passes(1 if self.cfg.radar.early_start else 2)  # T3
         objs, raw = self._candidates()
@@ -107,6 +110,7 @@ class UltrasonicSource:
         t0 = self.clock.now_ns()
         if self.baseline is None:
             self.baseline = radar.Baseline.load(self.baseline_path)
+        self._check_baseline_gap()
         self._prefetching = False
         self._run_passes(self.cfg.radar.prefetch_sweeps)
         objs, raw = self._candidates()
@@ -114,6 +118,12 @@ class UltrasonicSource:
             self.bus.publish("us.candidates", {**self._candidates_event(objs, raw), "rescan": True})
         self._record_scan("rescan", objs, raw)
         return ScanResult(objs, (self.clock.now_ns() - t0) / 1e9, raw)
+
+    def _check_baseline_gap(self) -> None:
+        """기준값을 만든 회전 간격이 지금 radar_gap_ms와 다르면 멈춘다(결정 0084: 서보 지연이 간격에 따라 달라 값이 어긋난다)."""
+        g = self.baseline.gap_ms
+        if g != self.cfg.radar_gap_ms:
+            raise RuntimeError(f"기준값은 회전 간격 {g if g is not None else '기록 없음'}ms로 만들었고 지금은 {self.cfg.radar_gap_ms}ms다: calibrate를 다시 한다")
 
     def _candidates_event(self, objs, raw) -> dict:
         """us.candidates(8.9절): 후보마다 search_r_mm(첫 십자 직선이 닿는 반경 = line_mm/2), values = {각도: 합친 거리}(없으면 None)."""
@@ -129,7 +139,7 @@ class UltrasonicSource:
         return n > 0 and self._fail_count >= n
 
     def _candidates(self):
-        vals, raw = radar.combine(self._passes, self._links_fn, self.cfg)
+        vals, raw = radar.combine(self._passes, self._links_fn, self.cfg, self.baseline)
         cands, arcs = radar.find_candidates(vals, self.baseline, self.cfg, raw.get("shift"))
         objs = []
         for c in cands:
@@ -160,6 +170,7 @@ class UltrasonicSource:
         self._arm_buf.clear()
         self._check_raw = []
         self._last_pose = None
+        self._gap(self.cfg.ping_gap_ms)  # 스트림도 간격을 같이 쓰므로 레이더 회전의 간격(radar_gap_ms)을 되돌린다
         self.link.send(cmd="stream", hz=hz, max_mm=300)
         self.link.expect(True)
         self._checking = True
@@ -242,7 +253,7 @@ class UltrasonicSource:
         self._record("scans", {
             "t_ns": self.clock.now_ns(), "kind": kind,
             "passes": [{"dir": p.dir, "meas": p.meas, "shift": p.shift} for p in self._passes],
-            "baseline": {"d": b.d, "unstable": sorted(b.unstable)} if b else None,
+            "baseline": {"d": b.d, "unstable": sorted(b.unstable), "fwd": b.fwd, "rev": b.rev, "gap_ms": b.gap_ms} if b else None,
             "values": raw["values"], "arcs": raw["arcs"], "masked": raw["masked"], "shift": raw["shift"],
             "candidates": [dataclasses.asdict(o) for o in objs]})
 
@@ -303,8 +314,18 @@ class UltrasonicSource:
                                                "servo_deg": self._servo_deg, "t_ns": new[-1][0],
                                                "angles": [a for _, a, _ in new], "d": [d for _, _, d in new]})
 
+    def _gap(self, ms: int) -> None:
+        self.link.send(cmd="gap", ms=ms)
+
+    def _sweep_timeout(self, n: int) -> float:
+        """n바퀴가 끝나기를 기다리는 시간(초): 바퀴마다 (각도 수 x 측정 간격) x 1.5 + 1."""
+        s = self.cfg.radar.sweep
+        pts = (s.to_deg - s.from_deg) // s.step_deg + 1
+        return n * (pts * self.cfg.radar_gap_ms / 1000 * 1.5 + 1) + 2
+
     def _start_sweep(self, n: int) -> None:
         self._service()
+        self._gap(self.cfg.radar_gap_ms)  # 회전은 radar_gap_ms(서보 지연이 2° 이하가 되는 간격, B4)
         self._passes, self._cur, self._cur_shift = [], [], {}
         self._total, self._dir, self._prog_i, self._prog_t = n, 1, 0, self.clock.now_ns()  # us.sweep_progress 셈
         s = self.cfg.radar.sweep
@@ -314,5 +335,6 @@ class UltrasonicSource:
 
     def _run_passes(self, n: int) -> None:
         self._start_sweep(n)
-        self._wait(lambda: len(self._passes) >= n, n * 2 + 2)
+        self._wait(lambda: len(self._passes) >= n, self._sweep_timeout(n))
         self.link.expect(False)
+        self._gap(self.cfg.ping_gap_ms)

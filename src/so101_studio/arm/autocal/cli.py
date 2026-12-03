@@ -3,6 +3,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+from ...core.calibration import REPO_CAL_DIR
 from .engine import AutoCalibrationError
 from .measure import GUIDE, compare, format_table, measure_only
 from .repeat import progress_line, repeat_status
@@ -15,16 +16,13 @@ def open_robot(cfg):
     """LeRobot SO-101 팔로워의 버스를 연다(읽기 연결만: 모터 확인). 캘리브레이션 파일 경로도 이 객체가 안다."""
     from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
-    robot = SO101Follower(SO101FollowerConfig(port=cfg.port, id=cfg.calibration_id))
+    robot = SO101Follower(SO101FollowerConfig(port=cfg.port, id=cfg.calibration_id, calibration_dir=REPO_CAL_DIR))
     robot.bus.connect()
     return robot
 
 
 def _old_calibration(robot, repo_path: Path) -> dict | None:
-    for p in (robot.calibration_fpath, repo_path):
-        if Path(p).is_file():
-            return json.loads(Path(p).read_text(encoding="utf-8"))
-    return None
+    return json.loads(repo_path.read_text(encoding="utf-8")) if repo_path.is_file() else None
 
 
 def run_calibrate(a, cfg, *, input_fn=input, out=print, opener=open_robot, now=datetime.now, config_dir: Path | None = None, runs_dir: Path = Path("runs")) -> int:
@@ -111,8 +109,8 @@ def _save(a, cfg, input_fn, out, opener, now, repo_path, runs_dir) -> int:
     robot = opener(cfg)
     try:
         report = _choose(a, cfg, runs_dir, _old_calibration(robot, repo_path), out, input_fn, now)
-        save_calibration(robot.bus, report, cache_path=Path(robot.calibration_fpath), repo_path=repo_path, runs_dir=runs_dir, now=now(), out=out)
-        sync_other_grippers(cfg, report["measured"], config_dir=repo_path.parent.parent, cache_dir=Path(robot.calibration_fpath).parent,
+        save_calibration(robot.bus, report, repo_path=repo_path, runs_dir=runs_dir, now=now(), out=out)
+        sync_other_grippers(cfg, report["measured"], config_dir=repo_path.parent.parent,
                             arm_file=repo_path.parent.parent / "arms" / f"{cfg.arm_name}.yaml" if getattr(cfg, "arm_name", "") else None, now=now(), out=out)
     finally:
         robot.bus.disconnect(disable_torque=False)

@@ -9,9 +9,14 @@ def _packet(sid: int, *params: int, instruction: int) -> bytes:
 
 
 def run_linkwatch(port: str = "COM3", baud: int = 1_000_000, period_s: float = 0.25, out=print, stop=lambda: False) -> dict:
-    import serial
+    if port.startswith("esp32:"):  # 팔 버스를 ESP32가 중계한다(결정 0082): doctor 탐침과 같은 pyserial 모양 어댑터
+        from ..doctor import open_port
 
-    s = serial.Serial(port, baud, timeout=0.05)
+        s = open_port(port)
+    else:
+        import serial
+
+        s = serial.Serial(port, baud, timeout=0.05)
     last, drops, t0, volt = None, 0, time.perf_counter(), None
     out(f"{port} {baud}bps, 서보 1~6 감시 시작. 커넥터를 하나씩 만져 보세요 (Ctrl+C로 끝).")
     try:

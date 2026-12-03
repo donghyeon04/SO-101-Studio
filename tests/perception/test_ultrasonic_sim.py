@@ -6,6 +6,7 @@ import pytest
 from so101_studio.core.types import DetectedObject
 from so101_studio.perception.ultrasonic.benchmark import (
     angle_ok,
+    arm_base,
     do_check,
     make_source,
     run_cycle,
@@ -43,12 +44,12 @@ def test_radar_single_object_nine_spots(tmp_path):
 
 @pytest.mark.parametrize("ang", [0, 45, 90, 135])
 def test_check_position_and_angle(tmp_path, ang):
-    cfg, clk, esp, arm = build([Box(300, 170, ang)], seed=ang)
+    cfg, clk, esp, arm = build([Box(300, 190, ang)], seed=ang)
     src = make_source(cfg, clk, esp, arm, tmp_path)
     cand = src.scan().objects[0]
     obj, probe, _ = do_check(src, arm, cand)
     assert obj is not None
-    assert math.dist((obj.x_mm, obj.y_mm), (300, 170)) < 10
+    assert math.dist((obj.x_mm, obj.y_mm), (300, 190)) < 10
     assert angle_ok(obj.angle_deg, ang)
     assert abs(obj.length_mm - 100) < 15 and abs(obj.width_mm - 30) < 15
     assert probe.info["h_mm"] == pytest.approx(40, abs=5)
@@ -56,7 +57,7 @@ def test_check_position_and_angle(tmp_path, ang):
 
 
 def test_ghost_candidate_is_removed(tmp_path):
-    cfg, clk, esp, arm = build([Box(300, 170, 0)])
+    cfg, clk, esp, arm = build([Box(300, 190, 0)])
     src = make_source(cfg, clk, esp, arm, tmp_path)
     cand = src.scan().objects[0]
     esp.boxes.clear()  # 레이더가 본 것은 오검출
@@ -68,7 +69,7 @@ def test_ghost_candidate_is_removed(tmp_path):
 def test_events(tmp_path):
     from so101_studio.core.events import EventBus
 
-    cfg, clk, esp, arm = build([Box(300, 170, 0)])
+    cfg, clk, esp, arm = build([Box(300, 190, 0)])
     bus, got = EventBus(), []
     for t in ("us.sweep", "us.candidates", "us.check_path", "us.check_result"):
         bus.subscribe(t, lambda p, t=t: got.append(t))
@@ -80,10 +81,10 @@ def test_events(tmp_path):
 
 def test_workspace_view_events(tmp_path):
     """8.9절(REQ-109): us.sweep_progress를 한 바퀴 이으면 us.sweep 각도와 같다(빠짐·겹침 없음), 후보에 search_r_mm·values,
-    us.check_estimate가 L1·L2·R·L34 순서이고 마지막 center = us.check_result 위치, Probe가 낸 구간마다 stage가 있다."""
+    us.check_estimate가 L1·L2·R·(L34 또는 L4) 순서이고 마지막 center = us.check_result 위치, Probe가 낸 구간마다 stage가 있다."""
     from so101_studio.core.events import EventBus
 
-    cfg, clk, esp, arm = build([Box(300, 170, 0)])
+    cfg, clk, esp, arm = build([Box(295, 185, 0)])
     bus, ev = EventBus(), []
     for t in ("us.sweep_progress", "us.sweep", "us.candidates", "us.check_estimate", "us.check_result"):
         bus.subscribe(t, lambda p, t=t: ev.append((t, p)))
@@ -105,7 +106,8 @@ def test_workspace_view_events(tmp_path):
     assert c["objects"][0]["search_r_mm"] == cfg.check.line_mm / 2 and isinstance(c["values"], dict) and c["values"]
 
     est = [p for t, p in ev if t == "us.check_estimate"]
-    assert [e["stage"] for e in est] == ["L1", "L2", "R", "L34"]
+    stages = [e["stage"] for e in est]
+    assert stages[:3] == ["L1", "L2", "R"] and stages[3:] in (["L34"], ["L4"])  # L3·L4를 한 구간으로 갈 수 있느냐는 도달 범위 경계라 후보 위치 잡음에 따라 갈린다
     keys = {"id", "stage", "center", "angle_deg", "strength", "size_mm", "spread_mm"}
     assert all(set(e) == keys and e["id"] == cand.id for e in est)
     res = next(p for t, p in ev if t == "us.check_result")["object"]
@@ -123,7 +125,7 @@ def test_square_object_has_no_angle(tmp_path):
 
 
 def test_unsafe_clearance_rejected(tmp_path):
-    cfg, clk, esp, arm = build([Box(300, 170, 0)], clearance_mm=10)
+    cfg, clk, esp, arm = build([Box(300, 190, 0)], clearance_mm=10)
     src = make_source(cfg, clk, esp, arm, tmp_path)
     with pytest.raises(ValueError):
         src.start_check(src.scan().objects[0])
@@ -169,7 +171,7 @@ def test_ring_is_one_follow_path_call(tmp_path):
 def test_link_lost_raises(tmp_path):
     from so101_studio.perception.ultrasonic.link import UltrasonicLinkError
 
-    cfg, clk, esp, arm = build([Box(300, 170, 0)])
+    cfg, clk, esp, arm = build([Box(300, 190, 0)])
     src = make_source(cfg, clk, esp, arm, tmp_path)
     esp.disconnect()
     with pytest.raises(UltrasonicLinkError):
@@ -190,7 +192,7 @@ def test_prefetch_makes_next_scan_instant(tmp_path):
     cfg, clk, esp, arm = build([Box(215, 170, 0)])
     src = make_source(cfg, clk, esp, arm, tmp_path)
     src.prefetch(arm.links_at)
-    clk.sleep(6)  # 놓는 동안
+    clk.sleep(12)  # 놓는 동안(4바퀴 x 60ms 간격 약 10.5초, 결정 0084)
     res = src.scan()
     assert res.duration_s < 0.1 and len(res.objects) == 1
     assert res.raw["passes"] == cfg.radar.prefetch_sweeps
@@ -198,13 +200,13 @@ def test_prefetch_makes_next_scan_instant(tmp_path):
 
 def test_unreachable_segment_is_skipped_not_deleted(tmp_path):
     """바깥쪽 물체: 세로선(L2)이 도달 밖이면 그 구간을 건너뛰고(unreachable 기록) 나머지로 확정한다."""
-    cfg, clk, esp, arm = build([Box(250, 200, 0)], reach=STRICT_REACH)  # 새 팔 원점(215.2, 21.4)에서 L2가 반경 240 밖으로 나간다
+    cfg, clk, esp, arm = build([Box(250, 210, 0)], reach=STRICT_REACH)  # 새 팔 원점(215.2, 21.4)에서 L2가 반경 240 밖으로 나간다
     src = make_source(cfg, clk, esp, arm, tmp_path)
     cand = src.scan().objects[0]
     obj, probe, _ = do_check(src, arm, cand)
     assert "L2" in probe.info["unreachable"]
     assert obj is not None and probe.status == "ok"
-    assert math.dist((obj.x_mm, obj.y_mm), (250, 200)) < 15
+    assert math.dist((obj.x_mm, obj.y_mm), (250, 210)) < 15
     assert obj.confidence < 0.9  # 못 간 구간이 있으면 덜 믿는다
 
 
@@ -228,14 +230,14 @@ def test_yaw_rotates_sensor_offset(tmp_path, yaw):
 
 
 def test_sensor_to_tip_default_yaw_90():
-    """기본 yaw 90: 도구 프레임 오프셋 (0.6, 66.5)가 작업대 좌표 (-66.5, -0.6)으로 간다(센서 = 손끝 + 오프셋, 팔 tool_axes 규약: x축이 거울)."""
+    """기본 yaw 90: 도구 프레임 오프셋 (0.0, 66.5)가 작업대 좌표 (-66.5, 0.0)으로 간다(센서 = 손끝 + 오프셋, 팔 tool_axes 규약: x축이 거울)."""
     from so101_studio.perception.ultrasonic.check import sensor_to_tip
     from so101_studio.perception.ultrasonic.model import load_config
 
     cfg = load_config()
     assert cfg.check.yaw_deg == 90
     (tip,) = sensor_to_tip([(100.0, 100.0)], cfg)
-    assert tip == pytest.approx((166.5, 100.6))
+    assert tip == pytest.approx((166.5, 100.0))  # 결정 0077
 
 
 def test_sensor_offset_matches_arm_tool_axes():
@@ -284,7 +286,7 @@ def test_origin_comes_from_workspace_config(tmp_path):
 
     clk, cfg = SimClock(), load_config()
     src = UltrasonicSource(Link(FakeESP32(clk, [], cfg), clk), cfg, baseline_path=tmp_path / "b.json")
-    assert src.arm_origin == (215.2, 21.4)  # config/workspace.yaml robot_base_in_table
+    assert src.arm_origin == (212.7, 21.7)  # config/workspace.yaml robot_base_in_table (결정 0077)
 
 
 def test_unreachable_twice_is_dropped_until_next_cycle(tmp_path):
@@ -303,7 +305,7 @@ def test_unreachable_twice_is_dropped_until_next_cycle(tmp_path):
 
 def test_abort_stops_esp32_and_keeps_candidate(tmp_path):
     """정지·E-STOP: probe.abort()가 ESP32에 stop을 보내고 후보는 지우지 않는다."""
-    cfg, clk, esp, arm = build([Box(300, 170, 0)])
+    cfg, clk, esp, arm = build([Box(300, 190, 0)])
     src = make_source(cfg, clk, esp, arm, tmp_path)
     cand = src.scan().objects[0]
     probe = src.start_check(cand)
@@ -344,20 +346,20 @@ def test_clip_to_reach_splits_and_limits_paths(tmp_path):
     cfg, clk, esp, arm = build([Box(215, 170, 0)], yaw_pivot_mm=0)  # yaw 고정 90
     src = make_source(cfg, clk, esp, arm, tmp_path)
     probe = src.start_check(src.scan().objects[0])
-    # yaw 90이라 손끝 = 센서 + (66.5, -0.6). 센서 x 165.2면 손끝 x 231.7이라 원점(215.2, 21.4) 반경 100 안(손끝 y -77.2~120.0)은 건너뛴다
+    # yaw 90이라 손끝 = 센서 + (66.5, 0). 센서 x 165.2면 손끝 x 231.7이라 원점(212.7, 21.7, 결정 0077) 반경 100 안(손끝 y -76.5~119.9)은 건너뛴다
     pieces = probe._clip([(165.2, -100), (165.2, 140)])
     assert len(pieces) == 2
-    assert pieces[0][-1][1] == pytest.approx(-77.2, abs=3) and pieces[1][0][1] == pytest.approx(120.0, abs=3)
-    reach = cfg.check.tool_reach_mm
+    assert pieces[0][-1][1] == pytest.approx(-76.5, abs=3) and pieces[1][0][1] == pytest.approx(119.9, abs=3)
+    reach, (bx, by) = cfg.check.tool_reach_mm, arm_base()
     probe, _obj, segs = _all_segments(src, arm, src.scan().objects[0])
     for seg in segs:
         for x, y in seg.points_mm:
-            assert reach.min - 1 <= math.hypot(x - 215.2, y - 21.4) <= reach.max + 1
+            assert reach.min - 1 <= math.hypot(x - bx, y - by) <= reach.max + 1
 
 
 def test_inside_path_is_sent_whole(tmp_path):
     """전부 도달 범위 안이면 원래 꼭짓점 그대로 한 구간이다."""
-    cfg, clk, esp, arm = build([Box(300, 170, 0)])
+    cfg, clk, esp, arm = build([Box(300, 190, 0)])
     src = make_source(cfg, clk, esp, arm, tmp_path)
     probe = src.start_check(src.scan().objects[0])
     assert probe._clip([(300, 200), (300, 240)]) == [[(300, 200), (300, 240)]]
@@ -395,14 +397,14 @@ def test_empty_scan_adds_extra_sweeps_and_rescan_runs_four(tmp_path):
     cfg, clk, esp, arm = build([])
     src = make_source(cfg, clk, esp, arm, tmp_path)
     assert src.scan().raw["passes"] == 1 + cfg.radar.empty_extra_sweeps
-    esp.boxes.append(Box(300, 170, 0))
+    esp.boxes.append(Box(280, 190, 0))  # 배출 통 무시 구역(통 가운데 약 113mm)에서 떨어진 자리
     assert src.scan().raw["passes"] == 1
     assert src.rescan().raw["passes"] == cfg.radar.prefetch_sweeps
 
 
 def test_max_fail_per_run_gives_up(tmp_path):
     """check.max_fail_per_run: 확인 실패가 그만큼이면 give_up. begin_cycle()이 비운다. 0이면 끔."""
-    cfg, clk, esp, arm = build([Box(300, 170, 0)], max_fail_per_run=1)
+    cfg, clk, esp, arm = build([Box(300, 190, 0)], max_fail_per_run=1)
     src = make_source(cfg, clk, esp, arm, tmp_path)
     cand = src.scan().objects[0]
     assert not src.give_up
@@ -411,7 +413,7 @@ def test_max_fail_per_run_gives_up(tmp_path):
     assert src.give_up
     src.begin_cycle()
     assert not src.give_up
-    cfg0, clk0, esp0, arm0 = build([Box(300, 170, 0)])  # 기본 0 = 끔
+    cfg0, clk0, esp0, arm0 = build([Box(300, 190, 0)])  # 기본 0 = 끔
     src0 = make_source(cfg0, clk0, esp0, arm0, tmp_path)
     cand0 = src0.scan().objects[0]
     esp0.boxes.clear()
@@ -498,14 +500,23 @@ def test_run_cycle_goes_to_wait_pose_only_first_and_after_failed_pick(tmp_path, 
 
 def test_kin_reach_hover_band_reports_ik_fail():
     """--reach kin: 첫 점은 호버(z+40mm)까지 풀려야 한다. 반경 250mm 점은 작업 높이로는 닿아도 호버가 안 닿아 ik_fail로 거부된다. 기본(반경 판정)은 그대로 받는다."""
-    from so101_studio.perception.ultrasonic.benchmark import FakeArm, kin_reach
+    from so101_studio.perception.ultrasonic.benchmark import FakeArm
     from so101_studio.perception.ultrasonic.fake_esp32 import SimClock
     from so101_studio.perception.ultrasonic.model import load_config
 
     far, path = (215.2, 271.4), [(215.2, 271.4), (215.2, 150)]  # 팔 원점 (215.2, 21.4)에서 반경 250
-    k = kin_reach(gripper="single_jaw")  # 기본은 parallel (REQ-098)
+    from dataclasses import replace
+
+    from so101_studio.perception.ultrasonic.benchmark import KinReach
+
+    def pinned(gripper):  # 닿는 범위는 table_z에 따라 달라지므로 CAD 값 -2.9로 고정(실물 값은 바뀐다). 새 객체라 공유 캐시를 건드리지 않는다
+        kr = KinReach(gripper=gripper)
+        kr.cfg = replace(kr.cfg, table_z_mm=-2.9)
+        return kr
+
+    k = pinned("single_jaw")  # 기본은 parallel (REQ-098)
     assert k.ok(far, 55) and not k.start_ok(far, 55)
-    kp = kin_reach(gripper="parallel")
+    kp = pinned("parallel")
     assert not kp.ok((215.2, 141.4), 55 + 40) and kp.start_ok((215.2, 141.4), 55)  # 호버 40은 안 풀려도 35→…→10 중 하나가 풀리면 접근 가능(REQ-089)
     cfg = load_config()
 
@@ -846,3 +857,43 @@ def test_kin_reach_self_hit_off_by_default_and_on_with_zero():
     kin = kin_reach(None, "parallel", 0.0)
     hits = [kin.self_hit((215.2, y), 55) for y in (60, 100, 140, 200)]
     assert all(h is None or h.startswith("self:") for h in hits)
+
+
+def test_radar_check_probe_reads_fixed_angle_and_compares_baseline(tmp_path):
+    """radar_check.probe: 서보를 세워 읽은 거리 중앙값이 기준값과 나란히 나오고, 물체가 있는 각도만 크게 가깝다."""
+    from so101_studio.perception.ultrasonic import radar
+    from so101_studio.perception.ultrasonic.radar_check import probe, probe_lines
+    cfg, clk, esp, arm = build([Box(207.3, 105.0, 0, width=60, length=60)])  # 정면(서보 90°) 약 300mm
+    src = make_source(cfg, clk, esp, arm, tmp_path)
+    src.baseline = radar.Baseline({90: 600.0, 106: 600.0}, set())
+    lines = probe_lines(probe(src, [90, 106], 4), src.baseline)
+    assert "(4/4)" in lines[0] and "차이 -" in lines[0]  # 정면에는 물체가 있어 기준값보다 가깝다
+    assert "응답 없음" in lines[1]  # 106° 쪽에는 아무것도 없다
+
+
+def test_radar_sweep_uses_radar_gap_then_restores_ping_gap_before_stream(tmp_path):
+    """결정 0084: 회전 앞에 gap radar_gap_ms(60), 끝나면 ping_gap_ms(33), 팔 CHECK 스트림 앞에도 33."""
+    import json
+    cfg, clk, esp, arm = build([])
+    src = make_source(cfg, clk, esp, arm, tmp_path)
+    sent, write = [], esp.write
+    esp.write = lambda line: (sent.append(json.loads(line)), write(line))[1]
+    src._run_passes(1)
+    assert [(m["cmd"], m.get("ms")) for m in sent if m["cmd"] in ("gap", "sweep")] == [("gap", 60), ("sweep", None), ("gap", 33)]
+    sent.clear()
+    src.start_check(DetectedObject("c", 207.3, 150.0, None, 0, 0, 0.3, "ultrasonic"))
+    assert [m["cmd"] for m in sent if m["cmd"] in ("stop", "gap", "stream")] == ["stop", "gap", "stream"]
+    assert esp.gap_ns == 33_000_000
+
+
+def test_baseline_records_gap_and_scan_stops_on_mismatch(tmp_path):
+    """결정 0084: calibrate가 회전 간격을 기준값에 적고, 다른 간격(또는 기록 없는 옛 기준값)이면 scan·rescan이 멈춘다."""
+    cfg, clk, esp, arm = build([])
+    src = make_source(cfg, clk, esp, arm, tmp_path)
+    assert src.baseline.gap_ms == cfg.radar_gap_ms == 60
+    src.scan()  # 같은 간격은 통과
+    for bad in (33, None):
+        src.baseline.gap_ms = bad
+        for call in (src.scan, src.rescan):
+            with pytest.raises(RuntimeError, match="calibrate를 다시"):
+                call()

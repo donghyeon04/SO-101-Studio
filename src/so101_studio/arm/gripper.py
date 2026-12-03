@@ -35,6 +35,8 @@ class Gripper(Protocol):
     needs_centering: bool  # 두 턱 끝 중간점이 손 기준점과 달라서 집기·놓기에서 손 위치를 보정해야 하는가
 
     def width_to_value(self, width_mm: float) -> float: ...  # 벌림 폭(mm) -> 그리퍼 값
+    @property
+    def zero_value(self) -> float: ...  # URDF 그리퍼 관절이 0인 그리퍼 값(calibrate --verify-zero의 0° 자세)
     def jaw_tips(self, pitch_deg: float, yaw_deg: float, v: float): ...  # 기준점에서 본 두 턱 끝 (작업대 좌표계 mm)
     def center_offset(self, pitch_deg: float, yaw_deg: float, v: float) -> np.ndarray: ...  # 기준점에서 본 두 턱 끝 중간점
     def set_joints(self, robot, v: float) -> None: ...  # placo 로봇의 그리퍼 관절(들)을 그리퍼 값 v에 맞춘다
@@ -83,6 +85,11 @@ class SingleJawGripper:
         """kin: 도구 프레임 보정(_C)·로봇 기준(base)·placo 로봇을 가진 Kinematics. cfg: 폭 표·기울기 설정(기하만 쓰면 없어도 된다)."""
         self.kin, self.cfg = kin, cfg
         self._jaw_ready = False
+
+    @property
+    def zero_value(self) -> float:
+        """URDF gripper 회전 관절 0°의 값(VALUE_TO_Q: q = -10 + 1.214 v, 카드 시험에 맞춘 가정): 약 8.237."""
+        return -VALUE_TO_Q[0] / VALUE_TO_Q[1]
 
     # ---- 폭 <-> 값
     def width_to_value(self, width_mm: float) -> float:
@@ -241,6 +248,11 @@ class ParallelGripper:
         pts = sorted((mm, v) for v, mm in self.cfg.gripper_width_mm)
         lo, hi = self.cfg.joint_limits_deg["gripper"]
         return float(np.clip(np.interp(width_mm, [p[0] for p in pts], [p[1] for p in pts]), lo, hi))
+
+    @property
+    def zero_value(self) -> float:
+        """URDF 0 자세 = 두 클램프 간격 0(set_joints가 ±간격/2로 둔다): 폭 0의 값. 관절 한계 하한 아래로는 내리지 않는다(실물 팔 파일은 1, 약 0.8mm)."""
+        return self.width_to_value(0.0)
 
     def _gap(self, v: float) -> float:
         pts = sorted(self.cfg.gripper_width_mm)

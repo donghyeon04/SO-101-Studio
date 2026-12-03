@@ -38,7 +38,7 @@ def test_load_configs():
     assert robot.port == "" and robot.pid == {"p": 16, "i": 0, "d": 32}
     assert len(robot.poses["home"]) == 6
     ws = load_workspace("config/workspace.yaml")
-    assert ws.base.x_mm == 215.2 and ws.base.y_mm == 21.4 and ws.table_mm == {"x": 425, "y": 375}  # 결정 0067
+    assert ws.base.x_mm == 212.7 and ws.base.y_mm == 21.7 and ws.table_mm == {"x": 425, "y": 375}  # 결정 0077
     assert ws.drop_zones["right"]["type"] == "bin" and ws.zone_slots("right") is None
 
 

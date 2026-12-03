@@ -7,7 +7,7 @@ from ..backend import RUN_MODES
 from ..param_meta import META
 from .common import Controls, meta_number
 
-TIMING_TEXT = {"now": "바로", "next_motion": "다음 동작부터", "reconnect": "재시작"}
+TIMING_TEXT = {"now": "바로", "next_motion": "다음 동작부터", "reconnect": "다시 연결"}
 # (제목, {파라미터: (이름, 설명)}). 목록에 없는 값은 "그 밖"에 설명 없이 보인다
 CARDS = (
     ("움직임", {
@@ -155,8 +155,20 @@ def build(backend, client_id: str, actions) -> None:
         ui.notify(reason or f"프리셋 {preset.value}을 불러왔습니다", type="negative" if reason else "positive")
         reload_values()
 
+    async def apply_reconnect() -> None:
+        reason, torque_off = await run.io_bound(backend.apply_reconnect)
+        if reason:
+            ui.notify(reason, type="negative")
+        elif torque_off:
+            ui.notify(f"다시 연결해 적용했습니다. 토크가 꺼진 서보: {', '.join(torque_off)}. 팔을 받쳐 주세요", type="warning")
+        else:
+            ui.notify("다시 연결해 적용했습니다", type="positive")
+
     with actions:
         count = ui.label("").classes("page-body").mark("param-count")
+        reconnect_button = controls.add(ui.button("다시 연결해 적용", on_click=controls.guard(apply_reconnect)).props("outline no-caps").mark("param-reconnect"))
+        reconnect_button.visible = False
+        reconnect_note = ui.label("").classes("stat-label").mark("param-reconnect-note")
         apply_button = ui.button("적용", on_click=controls.guard(apply, needs=metas)).props("no-caps").mark("param-apply")
 
     params = backend.arm.get_params()
@@ -193,5 +205,8 @@ def build(backend, client_id: str, actions) -> None:
     def tick() -> None:
         controls.refresh()
         mark_changed()
+        pending = backend.reconnect_pending()
+        reconnect_button.visible = bool(pending)
+        reconnect_note.text = f"다시 연결해야 적용: {', '.join(pending)}" if pending else ""
 
     ui.timer(0.5, tick)

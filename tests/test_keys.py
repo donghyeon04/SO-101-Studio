@@ -101,6 +101,7 @@ def test_powertest_runs_in_sim_and_writes_csv(svc, monkeypatch):
     from so101_studio.cli import powertest
 
     monkeypatch.setattr(powertest, "SETTLE_S", 0.2)
+    svc.safety.collision.set_scene(None)  # 이 시험은 바닥 검사만 본다(시험 작업대 600x400에 실물 레이더 자리가 얹혀 스윙이 스친다). 실물 장면은 아래 시험
     out = []
     res = powertest.run_powertest(svc, repeats=1, out=out.append)
     assert set(res["moves"]) == {"ok"} and res["baseline_v"] == 12.0 and res["sample_hz"] > 20
@@ -108,6 +109,27 @@ def test_powertest_runs_in_sim_and_writes_csv(svc, monkeypatch):
     assert svc.safety.check_xy and svc.safety.max_step_deg == 5.0  # 안전 검사도 되돌린다
     assert res["skipped"] == []  # 끝까지 편 자세도 바닥 검사를 통과한다
     assert (svc.logger.dir / "powertest.csv").exists()
+
+
+def test_powertest_swings_pass_the_safety_check_on_the_real_table(tmp_path):
+    """실물 작업대·장면(config/workspace.yaml, 레이더 결정 0077)에서 SWINGS가 모두 지나고 처음 자세로 돌아온다(건너뛰는 자세 없음)."""
+    from so101_studio.arm.sim_driver import SimDriver
+    from so101_studio.arm.trajectory import move_j
+    from so101_studio.cli import powertest
+    from so101_studio.core.types import JointState
+    from so101_studio.service.arm_service import ArmService
+
+    cfg = load_robot("config/robot.yaml")  # 실물 기본 그리퍼(parallel)
+    s = ArmService(SimDriver(cfg.poses["home"]), cfg, load_workspace("config/workspace.yaml"), speed_pct=100, log_root=str(tmp_path))
+    assert s.connect()[0]
+    try:
+        here = start = JointState(*cfg.poses["home"])
+        with s.safety.relaxed(check_xy=False, max_step_deg=8.0):
+            for q in [*(JointState(*v) for v in powertest.SWINGS), start]:
+                assert s.safety.check_path(move_j(here, q, powertest.V_MAX_DEG_S, powertest.A_MAX_DEG_S2)) is None, q
+                here = q
+    finally:
+        s.disconnect()
 
 
 def test_tracer_analysis_finds_the_shaking_joint_and_frequency():

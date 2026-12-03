@@ -64,6 +64,15 @@ class RobotConfig:
     contact_lag_units: float = 4.0
     grip_min_close_mm: float = 5.0  # 쥠 확인(6.6): 접촉 뒤 턱 끝 벌림이 벌린 폭 - 이 값보다 넓으면 쥐지 못한 것(윗면에 얹힘)으로 보고 no_object
     grip_drop_units: float = 1.0  # 쥠 다시 확인(6.6): 놓기 직전 그리퍼 값 - 예압 목표(grip_hold)가 이보다 작으면 떨어뜨린 것(dropped). 기울여 쥔 병렬은 보지 않는다
+    # 병렬 집기 감지(6.6, 결정 0078). grip_detect "lag"(단동식, 지연 판정·예압 목표) | "stall"(병렬: lo까지 밀어 멈춘 턱 폭으로 판정). 값은 실물 2-10 전 시작값
+    grip_detect: str = "lag"
+    grip_stall_units: float = 0.3  # 멈춤: 40ms 표본 사이 실제 값 변화가 이보다 작고
+    grip_stall_lead_units: float = 2.0  # 명령이 실제보다 이만큼 넘게 닫힌 쪽인 표본이
+    grip_stall_n: int = 5  # 이만큼 이어지면(약 0.2초). 끝 도착은 실제 <= lo + grip_stall_lead_units
+    grip_close_margin_s: float = 3.0  # 시간 초과: 닫기 시작부터 경로 시간 + 이 값
+    grip_empty_mm: float = 5.0  # 멈춘 턱 폭이 이 이하면 빈손(empty)
+    grip_width_in_mm: float = 20.0  # 물체 폭 W − 이 값 이상이면 쥔 것(아래면 short)
+    grip_width_out_mm: float = 15.0  # W + 이 값보다 넓으면 윗면에 얹힘(on_top)
     gripper_squeeze_torque: int = 300
     gripper_hold_torque: int = 200  # 들고 옮기는 동안의 조임 한계(RAM Torque_Limit). 그리퍼 Overload_Torque 25% 아래로 둔다 (결정 0033)
     grip_preload_units: float = 2  # 접촉하면 그리퍼 목표를 지금 위치에서 이만큼 더 닫힌 쪽으로 둔다(명령이 실제보다 많이 닫혀 계속 미는 것을 없앤다)
@@ -87,6 +96,7 @@ class RobotConfig:
     tool_a_max_mm_s2: float = 500
     tool_jerk_max_mm_s3: float = 3000
     joint_offsets_deg: dict[str, float] = field(default_factory=dict)
+    display_offsets_deg: dict[str, float] = field(default_factory=dict)  # 3D 표시에만 더하는 관절 보정(도). IK·집기·MuJoCo는 그대로. 실물 조립이 URDF와 다를 때 3D를 실물에 맞춘다
     joint_limits_deg: dict[str, list[float]] = field(default_factory=dict)
     poses: dict[str, list[float]] = field(default_factory=dict)
     arm_name: str = ""  # 고른 팔 파일 이름(config/arms/<이름>.yaml). 비어 있으면 팔 파일 없이 robot.yaml만 읽은 것 (decisions/0027)
@@ -186,6 +196,11 @@ def resolve_arm(arms_dir: Path, local: dict, arm: str | None = None, serials=())
 GRIPPER_TYPES = ("single_jaw", "parallel")
 
 
+def _local_default(robot_path: Path) -> Path:
+    """robot.yaml 옆 local.yaml(PC별 값). 시험은 tests/conftest.py가 이 함수를 바꿔 그 PC의 실물 local.yaml을 읽지 않는다(REQ-130)."""
+    return robot_path.parent / "local.yaml"
+
+
 def load_robot_ex(path: str | Path = "config/robot.yaml", arm: str | None = None, serials=(), arms_dir: str | Path | None = None,
                   local_path: str | Path | None = None, gripper: str | None = None) -> tuple[RobotConfig, dict]:
     """robot.yaml <- config/arms/<팔>.yaml <- config/grippers/<종류>.yaml <- config/local.yaml 순서로 겹쳐 읽는다(뒤가 앞을 덮고, 키 단위로 통째로 바꾼다).
@@ -194,7 +209,7 @@ def load_robot_ex(path: str | Path = "config/robot.yaml", arm: str | None = None
     (설정, {"arm": 이름|None, "reason": 이유, "files": [읽은 파일], "gripper_from": 그리퍼를 고른 곳})."""
     path = Path(path)
     arms_dir = Path(arms_dir) if arms_dir else path.parent / "arms"
-    local_path = Path(local_path) if local_path else path.parent / "local.yaml"
+    local_path = Path(local_path) if local_path else _local_default(path)
     local = _read_yaml(local_path)
     name, reason = resolve_arm(arms_dir, local, arm, serials)
     merged = _read_yaml(path)

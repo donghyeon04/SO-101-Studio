@@ -30,7 +30,8 @@ GRIPPER_FRAME_POS = (-0.0079, -0.000218121, -0.0981274)
 GRIPPER_FRAME_QUAT = (0.0, 0.0, 1.0, 0.0)  # (w, x, y, z)
 
 # 받침 충돌 geom: 원본 menagerie base body에는 충돌 geom이 없다(전부 visual). 경계 상자(base 프레임 = URDF base_link, m)로 더한다.
-# 결정 0067(H-2·H-3): 옛 받침(base_so101_v2)은 새 J1 받침(assets/assets/base_mount_h0.stl, J1 모터 밑면 z 24mm 아래)으로 바꾼다.
+# 결정 0067·0077(H-2·H-3): 옛 받침(base_so101_v2)은 새 J1 받침(assets/assets/base_mount_h0.stl, J1 모터 밑면 z 24mm 아래)으로 바꾼다.
+# base_box는 그 위 URDF 받침 링크 메쉬(모터 홀더·J1 모터·전원판)만 덮어 결정 0077에도 그대로다(받침 메쉬는 base_mount_box).
 BASE_BOX_POS = (0.0124, 0.0, 0.0470)  # 모터 홀더·J1 모터·전원판 메쉬의 경계(z 23.7~70.2mm)
 BASE_BOX_HALF = (0.0434, 0.0256, 0.0232)
 BASE_MOUNT_STL = Path(__file__).resolve().parents[3] / "assets" / "assets" / "base_mount_h0.stl"  # base_link 좌표 m(URDF와 같은 파일)
@@ -182,8 +183,9 @@ def load_model(scene=None, objects=(), *, base: frames.Pose2D, table_z_mm: float
 
 
 def _replace_base_mount(spec, table_z_mm: float) -> None:
-    """옛 받침 visual(base_so101_v2)을 지우고 새 J1 받침 메쉬를 visual로, 그 경계 상자를 충돌 geom(base_mount_box)으로 더한다(결정 0067).
-    메쉬 아래쪽 돌기(z −15.3mm까지, 판·프로파일 구멍에 꽂히는 핀으로 보임)는 충돌 상자에서 빼고 작업 면(table_z_mm) 위만 쓴다."""
+    """옛 받침 visual(base_so101_v2)을 지우고 새 J1 받침 메쉬를 visual로, 그 경계 상자를 충돌 geom(base_mount_box)으로 더한다(결정 0067·0077).
+    메쉬 아래쪽 돌기(z −15.5mm까지, 판·프로파일 구멍에 꽂히는 핀으로 보임)는 충돌 상자에서 빼고 작업 면(table_z_mm) 위만 쓴다.
+    결정 0077 메쉬는 판 위 고정판(base_link x −23~57, y ±52, 높이 약 22.6mm)을 포함해 상자가 고정판 전체를 덮는다(J1 모터 밑면 z 21.1까지, 고정판 위로 1.4mm 여유)."""
     import mujoco
     import trimesh
 

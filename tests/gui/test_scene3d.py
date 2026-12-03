@@ -44,6 +44,12 @@ def test_urdf_cfg_follows_urdf_joint_order_and_gripper_mapping():
     assert got == pytest.approx([math.radians(-10), math.radians(50), math.radians(10)])
 
 
+def test_urdf_cfg_display_offset_only_shifts_the_shown_joint():
+    q = JointState(10, 20, 30, 40, 50, 0)
+    got = urdf_cfg(q, ("wrist_roll", "wrist_flex"), offsets_deg={"wrist_roll": 90})  # 3D 표시만 90° 보정, 다른 관절·IK는 그대로
+    assert got == pytest.approx([math.radians(140), math.radians(40)])
+
+
 def test_urdf_cfg_parallel_gripper_is_half_gap_in_meters():
     """REQ-041: 병렬 URDF의 gripper는 직선 관절(m). 값 50이면 폭 42mm -> 오른쪽 +0.021, 왼쪽 -0.021."""
     q = JointState(0, 0, 0, 0, 0, 50)

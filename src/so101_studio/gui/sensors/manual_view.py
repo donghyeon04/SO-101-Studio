@@ -14,10 +14,16 @@ def plane_svg(table_mm: dict, objects, zones: dict, base, reach_mm: dict, select
     """위에서 본 작업대. SVG 좌표는 mm이고 y만 뒤집는다(작업대는 y가 위로 간다)."""
     w, h = table_mm["x"], table_mm["y"]
     parts = [f'<rect x="0" y="0" width="{w}" height="{h}" fill="{theme.CARD}" stroke="{theme.CONTROL_BORDER}" stroke-width="2"/>']
-    for x in range(100, int(w), 100):
-        parts.append(f'<line x1="{x}" y1="0" x2="{x}" y2="{h}" stroke="{theme.LINE}"/>')
-    for y in range(100, int(h), 100):
-        parts.append(f'<line x1="0" y1="{y}" x2="{w}" y2="{y}" stroke="{theme.LINE}"/>')
+    for x in range(10, int(w), 10):  # 판 시트(결정 0076)와 같은 10mm 가는 선, 50mm 굵은 선, 50mm마다 좌표 숫자
+        major = x % 50 == 0
+        parts.append(f'<line x1="{x}" y1="0" x2="{x}" y2="{h}" stroke="{theme.CONTROL_BORDER if major else theme.LINE}" stroke-width="{1.4 if major else 0.6}"/>')
+        if major:
+            parts.append(f'<text x="{x}" y="{h - 8}" text-anchor="middle" font-size="12" fill="{theme.MUTED}">{x}</text>')
+    for y in range(10, int(h), 10):
+        major = y % 50 == 0
+        parts.append(f'<line x1="0" y1="{h - y}" x2="{w}" y2="{h - y}" stroke="{theme.CONTROL_BORDER if major else theme.LINE}" stroke-width="{1.4 if major else 0.6}"/>')
+        if major:
+            parts.append(f'<text x="6" y="{h - y + 4}" font-size="12" fill="{theme.MUTED}">{y}</text>')
     bx, by = base.x_mm, h - base.y_mm
     for r in (reach_mm["min"], reach_mm["max"]):
         parts.append(f'<circle cx="{bx}" cy="{by}" r="{r}" fill="none" stroke="{theme.MUTED}" stroke-dasharray="8 6"/>')

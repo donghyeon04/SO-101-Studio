@@ -222,7 +222,7 @@ def sensor_offset(parts) -> dict:
     tip = np.array([0.0, 0.0, TIP_Z_GL])
     v = c - tip
     off = {"x": round(float(v[0]), 1), "y": round(float(-v[1]), 1), "z": round(float(v[2]), 1)}  # gripper_link -> 조립 방향(y만 뒤집힘)
-    now = {"x": 0.6, "y": 66.5, "z": 99.5}
+    now = {"x": 0.0, "y": 66.5, "z": 92.0}  # config/ultrasonic.yaml 결정 0077
     return {"cad_mm": off, "now_mm": now, "diff_mm": {k: round(off[k] - now[k], 1) for k in off}}
 
 

@@ -206,3 +206,67 @@ def test_ultrasonic_source_does_not_draw_the_truth_as_plan_objects(backend, monk
     assert not any(n.startswith("/objects/") for n in handles)
     monkeypatch.undo()
     backend._changed_objects()
+
+
+def test_device_baseline_measure_locks_keeps_old_until_write_then_probe(backend):
+    """gui-spec 12.13 PR2: [기준값 재기]는 장치 작업으로 잠그고 runs 쪽 파일에만 쓴다. [이 기준값 쓰기] 뒤에야 소스 기준값이 바뀐다. probe는 각도마다 한 줄."""
+    from pathlib import Path
+
+    from so101_studio.gui.backend import DEVICE_JOB_TEXT
+
+    assert "초음파로" in backend.measure_baseline()  # 수동 인식에서는 하지 않는다
+    try:
+        assert backend.select_perception("sim") is None
+        src = backend.perception_source
+        old, old_path = src.baseline, src.baseline_path
+        seen = []
+        calibrate = src.calibrate
+
+        def spy():
+            seen.append((backend.move_lock(), backend.connection_busy(), backend.start_task()))
+            return calibrate()
+
+        src.calibrate = spy
+        res = backend.measure_baseline()
+        assert isinstance(res, dict), res
+        assert seen == [(DEVICE_JOB_TEXT.format("레이더 기준값 재기"), True, DEVICE_JOB_TEXT.format("레이더 기준값 재기"))]
+        assert Path(res["path"]).exists() and res["path"] != str(old_path) and res["angles"] > 0
+        assert res["diff"]["angles"] > 0 and src.baseline is old and src.baseline_path == old_path
+        assert backend.move_lock() is None and not backend.connection_busy()
+        assert backend.write_baseline() is None
+        assert src.baseline is not old and old_path.exists()
+        assert backend.write_baseline() == "먼저 [기준값 재기]를 하세요"
+        assert "정수" in backend.probe_radar([5])
+        lines = backend.probe_radar([74, 90, 106])
+        assert isinstance(lines, list) and [ln.split("°")[0].strip() for ln in lines] == ["74", "90", "106"]
+        assert backend._device_job is None
+        src.baseline = None
+        from so101_studio.gui.backend import NO_BASELINE_TEXT
+
+        assert backend.start_task() == NO_BASELINE_TEXT
+        src.baseline = old
+        gap = old.gap_ms
+        old.gap_ms = 33  # 옛 33ms 기준값(결정 0084)
+        assert "다시 재세요" in backend.start_task()
+        old.gap_ms = gap
+    finally:
+        assert backend.select_perception("manual") is None
+
+
+def test_real_ultrasonic_refused_while_esp32_page_board_is_connected(backend, monkeypatch):
+    """ESP32 페이지 연결과 초음파(실물)이 같은 포트(EspHub)를 같이 읽지 않는다(12.13 포트 주인)."""
+    monkeypatch.setattr(backend, "esp_board", SimpleNamespace(connected=True), raising=False)
+    assert "[끊기]" in backend.select_perception("real", port="COM5")
+    assert backend.perception_kind == "manual"
+
+
+def test_device_job_claim_lets_only_one_through(backend, monkeypatch):
+    """두 번 누른 [기준값 재기]·[probe]는 하나만 시작한다."""
+    monkeypatch.setattr(backend, "perception_source", SimpleNamespace())
+    monkeypatch.setattr(backend, "_device_ready", lambda: None)
+    assert backend._claim_device("레이더 probe") is None
+    monkeypatch.setattr(backend, "_device_ready", lambda: "장치 작업 중입니다" if backend._device_job else None)
+    try:
+        assert backend._claim_device("레이더 기준값 재기") == "장치 작업 중입니다"
+    finally:
+        backend._device_job = None

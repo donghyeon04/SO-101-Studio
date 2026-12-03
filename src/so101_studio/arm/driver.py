@@ -7,7 +7,9 @@ from typing import ClassVar
 
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
+from ..core.calibration import REPO_CAL_DIR
 from ..core.types import JointState
+from . import esp_bridge
 from .logged_bus import LoggedBus
 
 JOINTS = [f.name for f in fields(JointState)]
@@ -63,7 +65,9 @@ class ArmDriver:
                 break
 
     def connect(self, port: str, calibration_id: str) -> None:
-        robot = SO101Follower(SO101FollowerConfig(port=port, id=calibration_id))
+        robot = SO101Follower(SO101FollowerConfig(port=port, id=calibration_id, calibration_dir=REPO_CAL_DIR))
+        if port.startswith(esp_bridge.PREFIX):  # 버스를 ESP32가 중계한다(결정 0082). 나머지는 직결과 같다
+            esp_bridge.attach(robot.bus, port[len(esp_bridge.PREFIX):])
         robot.bus.connect()
         self._robot = robot
         self._logged = None
@@ -71,7 +75,7 @@ class ArmDriver:
         self.locked_reason = None
         if not robot.is_calibrated:  # 읽기만 허용: 서보에 아무것도 쓰지 않고, 움직이는 명령은 MotionController가 막는다
             self.locked_reason = (f"캘리브레이션 불일치: {calibration_id}. 서보의 호밍 오프셋·범위가 캘리브레이션 파일과 다르거나 파일이 이 PC에 없다. "
-                                  "config/calibration/<id>.json을 ~/.cache/huggingface/lerobot/calibration/robots/so_follower/로 복사하거나 lerobot-calibrate를 다시 한다")
+                                  "config/calibration/<id>.json(LeRobot도 이 파일을 읽는다)이 이 PC에 없거나 서보와 다르면 so101 calibrate --auto --measure-only로 측정하고 --save로 맞춘다")
             return
         # 연결은 토크를 끄는 쓰기를 하지 않는다: 토크가 켜진 채(특히 팔이 뻗은 자세) 다시 연결해도 팔이 떨어지지 않게 한다.
         # 토크가 꺼져 있는지는 두 번 읽어 모두 꺼져 있을 때만 믿는다(한 번 잘못 읽은 0으로 꺼진 것으로 보지 않는다).

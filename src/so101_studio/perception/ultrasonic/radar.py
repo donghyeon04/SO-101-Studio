@@ -24,18 +24,31 @@ class Candidate:
 
 @dataclass
 class Baseline:
-    d: dict  # 각도 -> mm, None = 600 안에 메아리 없음
+    d: dict  # 각도 -> mm, None = 600 안에 메아리 없음 (정·역 합친 기준값 base)
     unstable: set
+    fwd: dict | None = None  # 정방향 바퀴만의 기준값 base_fwd (없으면 방향을 구분하지 않는 옛 기준값)
+    rev: dict | None = None  # 역방향 바퀴만의 기준값 base_rev
+    gap_ms: int | None = None  # 이 기준값을 만들 때의 회전 측정 간격(radar_gap_ms). 없으면(옛 기준값) 간격을 모른다
+
+    def offset(self, direction: int, a) -> float:
+        """그 방향 바퀴의 어긋남(base_dir - base). 방향별 값이 없거나 한쪽이 응답 없음이면 0."""
+        per = self.fwd if direction > 0 else self.rev
+        if per is None or per.get(a) is None or self.d.get(a) is None:
+            return 0.0
+        return per[a] - self.d[a]
 
     def save(self, path) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_text(
-            json.dumps({"d": {str(a): v for a, v in self.d.items()}, "unstable": sorted(self.unstable)}), encoding="utf-8")
+        j = {"d": {str(a): v for a, v in self.d.items()}, "unstable": sorted(self.unstable), "gap_ms": self.gap_ms}
+        if self.fwd is not None:
+            j["fwd"], j["rev"] = ({str(a): v for a, v in m.items()} for m in (self.fwd, self.rev))
+        Path(path).write_text(json.dumps(j), encoding="utf-8")
 
     @classmethod
     def load(cls, path) -> "Baseline":
         j = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls({int(a): v for a, v in j["d"].items()}, set(j["unstable"]))
+        per = lambda k: {int(a): v for a, v in j[k].items()} if k in j else None
+        return cls({int(a): v for a, v in j["d"].items()}, set(j["unstable"]), per("fwd"), per("rev"), j.get("gap_ms"))
 
 
 def azimuth_deg(cfg, servo_deg: float) -> float:
@@ -49,18 +62,27 @@ def polar(cfg, servo_deg: float, dist_mm: float) -> tuple[float, float]:
 
 
 def make_baseline(passes: list[Pass]) -> Baseline:
-    """빈 작업대 여러 바퀴의 각도별 중앙값. 바퀴 사이 차이가 20mm를 넘으면 불안정."""
-    vals: dict = {}
+    """빈 작업대 여러 바퀴의 기준값(ultrasonic-spec 5절 1). 방향별 중앙값 base_fwd·base_rev와 둘의 중앙값 base.
+    같은 방향 바퀴끼리 차이가 20mm를 넘는 각도만 불안정이다(서보 지연이 방향별로 값을 밀기 때문에 방향이 다른 바퀴는 비교하지 않는다)."""
+    vals: dict = {1: {}, -1: {}}
     for p in passes:
         for _, a, d in p.meas:
-            vals.setdefault(a, []).append(d)
-    base, unstable = {}, set()
-    for a, v in vals.items():
-        found = [x for x in v if x is not None]
+            vals[1 if p.dir > 0 else -1].setdefault(a, []).append(d)
+    per, unstable = {}, set()
+    for direction, by_angle in vals.items():
+        med = {}
+        for a, v in by_angle.items():
+            found = [x for x in v if x is not None]
+            med[a] = statistics.median(found) if found else None
+            if found and (max(found) - min(found) > 20 or (len(found) < len(v) and len(found) < 2)):
+                unstable.add(a)
+        per[direction] = med
+    fwd, rev = per[1], per[-1]
+    base = {}
+    for a in sorted(set(fwd) | set(rev)):
+        found = [m[a] for m in (fwd, rev) if m.get(a) is not None]
         base[a] = statistics.median(found) if found else None
-        if found and (max(found) - min(found) > 20 or (len(found) < len(v) and len(found) < 2)):
-            unstable.add(a)
-    return Baseline(base, unstable)
+    return Baseline(base, unstable, fwd, rev)
 
 
 def mask_arm(meas, links_fn, cfg, shift=None) -> tuple[list, set]:
@@ -86,15 +108,16 @@ def mask_arm(meas, links_fn, cfg, shift=None) -> tuple[list, set]:
     return kept, masked
 
 
-def combine(passes: list[Pass], links_fn, cfg) -> tuple[dict, dict]:
-    """각도별 중앙값(응답 없음·지운 측정은 빼고 센다). 값이 없으면 None. raw = 각도별 바퀴 값, 지운 각도."""
+def combine(passes: list[Pass], links_fn, cfg, base: Baseline | None = None) -> tuple[dict, dict]:
+    """각도별 중앙값(응답 없음·지운 측정은 빼고 센다). 값이 없으면 None. raw = 각도별 바퀴 값, 지운 각도.
+    base가 방향별 값을 가졌으면 먼저 각 바퀴 값에서 그 방향의 어긋남(base_dir - base)을 뺀다(spec 5절 2)."""
     per: dict = {}
     masked_all: set = set()
     for p in passes:
         kept, masked = mask_arm(p.meas, links_fn, cfg, p.shift)
         masked_all |= masked
         for _, a, d in kept:
-            per.setdefault(a, []).append(d)
+            per.setdefault(a, []).append(d if d is None or base is None else d - base.offset(p.dir, a))
         for a in masked:
             per.setdefault(a, [])
     out = {}

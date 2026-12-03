@@ -196,6 +196,41 @@ def test_a0_summary_four_cases():
     assert a0_summary(fix, cfg, origin).endswith(f"arm_sensor_offset_mm: {{x: {round(off.x + 3, 1):g}, y: {round(off.y - 4, 1):g}, z: {round(off.z + 2, 1):g}}}")
 
 
+def test_a0_result_gives_numbers_for_the_gui():
+    """GUI의 [이 값 저장]이 쓰는 숫자: 상태 네 가지와 고칠 값 dict(글 a0_summary와 같은 판정)."""
+    from so101_studio.service.check_test import a0_result
+
+    rows, cfg, origin = _a0_rows([(0.5, -0.5, 1.0)] * 5)
+    assert a0_result(rows, cfg, origin)["state"] == "pass" and a0_result(rows, cfg, origin)["new_offset"] is None
+    r = a0_result(rows[:4] + [{**rows[4], "status": "empty", "x_mm": None}], cfg, origin)
+    assert r["state"] == "incomplete" and r["ok"] == 4
+    shaky, _, _ = _a0_rows([(0, 0, 0), (5, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)])
+    assert a0_result(shaky, cfg, origin)["state"] == "unstable" and a0_result(shaky, cfg, origin)["new_offset"] is None
+    fix, _, _ = _a0_rows([(3, -4, 2)] * 5)
+    off = cfg.arm_sensor_offset_mm
+    r = a0_result(fix, cfg, origin)
+    assert r["state"] == "fix" and r["new_offset"] == {"x": round(off.x + 3, 1), "y": round(off.y - 4, 1), "z": round(off.z + 2, 1)}
+
+
+def test_parse_obj_refuses_bad_text_tall_objects_and_non_square_a0_bars():
+    from so101_studio.service.check_test import parse_obj
+
+    assert parse_obj("a1", None) == (40, 80, 40) and parse_obj("a0", None) == (10, 10, 40) and parse_obj("a1", "20X30x40") == (20, 30, 40)
+    for sub, text, why in (("a1", "40x80", "폭x길이x높이"), ("a1", "40x80x60", "max_object_height_mm"), ("a0", "10x20x40", "폭 = 길이")):
+        with pytest.raises(ValueError, match=why):
+            parse_obj(sub, text)
+
+
+def test_run_a1_writes_progress_to_the_out_callback(tmp_path):
+    """GUI는 print 대신 out으로 진행 글을 받는다: 장면을 놓지 못한 첫 회(place가 None)면 글 없이 끝, radar_clear 실패면 그 글이 out으로 간다."""
+    from so101_studio.service.check_test import a0_plan, run_a1
+
+    got = []
+    run = truth.TruthRun("A0", None, sim=True, root=tmp_path)
+    runner = types.SimpleNamespace(_wait_pose=lambda hover: types.SimpleNamespace(status="fail"), _trail=None)
+    res = run_a1(None, runner, types.SimpleNamespace(saved=[]), run, lambda item: None, a0_plan(), per_rep=5, out=got.append)
+    assert [r["status"] for r in res] == ["radar_clear"] and got == ["  1/5: radar_clear 이동 실패, 멈춘다"]
+
 def test_checktest_a0_refuses_a_non_square_bar(tmp_path, monkeypatch):
     monkeypatch.setattr(truth, "ROOT", tmp_path / "truth")
     with pytest.raises(SystemExit, match="폭 = 길이"):

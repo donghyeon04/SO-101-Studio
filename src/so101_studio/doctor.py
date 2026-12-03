@@ -32,6 +32,10 @@ def packet(sid: int, instruction: int, *params: int) -> bytes:
 
 def open_port(device: str):
     """DTR/RTS를 내린 채 연다(open() 앞에서 설정해야 열 때 신호가 올라가지 않는다)."""
+    if device.startswith("esp32:"):  # 팔 버스를 ESP32가 중계한다(결정 0082)
+        from .arm.esp_bridge import PREFIX, EspSerial
+
+        return EspSerial(device[len(PREFIX):])
     import serial
 
     s = serial.Serial()
@@ -169,7 +173,7 @@ def doctor(cfg=None, probe: bool = True, port: str | None = None, progress=None,
     cal, cal_path = (find_calibration(cfg_now.calibration_id, config_dir) if cfg_now.calibration_id else (None, ""))
     gsel = f" (그리퍼 {cfg_now.gripper})"  # 그리퍼별 캘리브레이션(7.1): 지금 그리퍼가 고른 파일
     checks.append(_check("캘리브레이션 파일", "ok" if cal else "fail", f"{cfg_now.calibration_id}{gsel}: {cal_path}" if cal else f"{cfg_now.calibration_id or '(id 없음)'}{gsel} 파일을 못 찾았다",
-                         "" if cal else "lerobot-calibrate --robot.type=so101_follower --robot.port=<포트> --robot.id=<id> (모터에 쓰고 움직이니 직접 실행한다)"))
+                         "" if cal else "lerobot-calibrate --robot.type=so101_follower --robot.port=<포트> --robot.id=<id> --robot.calibration_dir=<레포>/config/calibration (모터에 쓰고 움직이니 직접 실행한다)"))
 
     zero = zero_check(cfg_now, config_dir) if cfg_now.calibration_id else {"state": "needed", "reason": "캘리브레이션 id가 없다", "date": None, "sha256": None}
     checks.append(_check("0° 자세 확인", "ok" if zero["state"] == "checked" else "warn",
@@ -183,11 +187,14 @@ def doctor(cfg=None, probe: bool = True, port: str | None = None, progress=None,
 
     # 포트 역할과 탐침
     roles, arm_result, probed = [], None, {}
+    via_esp = bool(port) and port.startswith("esp32:")  # --port esp32:COM5: COM5를 ESP32 중계로 탐침한다
+    if via_esp:
+        port = port[len("esp32:"):]
     candidates = [p for p in usb if p["device"] == port] if port else [p for p in usb if p.get("vid") != ports_mod.ESP32_VID]
     if probe:
         for p in candidates:
             say(f"{p['device']} 탐침 (PING/READ만)")
-            probed[p["device"]] = probe_servos(p["device"])
+            probed[p["device"]] = probe_servos(("esp32:" if via_esp else "") + p["device"])
     for p in port_list:
         dev = p["device"]
         r = probed.get(dev)

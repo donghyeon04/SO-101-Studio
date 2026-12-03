@@ -270,6 +270,21 @@ def test_top_bar_run_mode_and_doctor(backend):
     asyncio.run(go())
 
 
+def test_top_bar_connection_dialog_opens_for_owner(backend):
+    """결정 0083(먼저 내는 방식): 조작권이 있으면 연결 대화창이 열리고, 시뮬레이션 앱이면 '시뮬레이션'이 골라져 있다. 다시 시작은 누르지 않는다."""
+    async def go():
+        async with user_simulation(gui_app.make_root(backend)) as user:
+            await user.open("/start")  # 처음 붙은 브라우저가 조작권을 가져간다
+            user.find(marker="top-connect").click()
+            await user.should_see(marker="connect-dialog", retries=30)
+            assert next(iter(user.find(marker="connect-kind").elements)).value == "sim"
+
+    try:
+        asyncio.run(go())
+    finally:
+        backend.owner = None
+
+
 async def _until(check, timeout=8.0) -> bool:
     import time
     end = time.monotonic() + timeout

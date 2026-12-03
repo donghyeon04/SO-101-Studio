@@ -6,7 +6,7 @@ from so101_studio.core.config import load_robot, load_workspace
 from so101_studio.core.types import JointState
 from so101_studio.service.arm_service import ArmService
 
-CFG, WS = replace(load_robot("config/robot.yaml", gripper="parallel"), self_clear_mm=0.0), load_workspace("config/workspace.yaml")  # 자기 접촉 검사를 켠 채 본다(기본은 끔, REQ-119)
+CFG, WS = replace(load_robot("config/robot.yaml", gripper="parallel"), self_clear_mm=0.0, table_z_mm=-2.9), load_workspace("config/workspace.yaml")  # 자기 접촉 검사를 켠 채 본다(기본은 끔, REQ-119)
 LOW = [-84.5154, -58.9084, 61.8415, 87.0669, -84.5159, 3.0]  # 사용자 사례: 턱 가운데 (132, 30), 면 위 7mm, 수직 아래(베이스 바로 앞 바닥 근처)
 
 

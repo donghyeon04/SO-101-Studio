@@ -114,7 +114,7 @@ def gripper_text(info: dict) -> str:
 ZERO_CHECK_STEP = "so101 calibrate --verify-zero로 0° 자세를 확인합니다 (팔이 움직입니다)"
 NEW_ARM_STEPS = (
     "1. lerobot-setup-motors로 서보 ID를 정합니다 (모터에 씁니다)",
-    "2. lerobot-calibrate --robot.id=<id>로 캘리브레이션합니다 (팔이 움직입니다)",
+    "2. lerobot-calibrate --robot.id=<id> --robot.calibration_dir=<레포>/config/calibration으로 캘리브레이션합니다 (팔이 움직입니다)",
     "3. so101 doctor로 보드 시리얼을 확인합니다",
     "4. config/arms/_template.yaml을 복사해 값을 채웁니다",
 )

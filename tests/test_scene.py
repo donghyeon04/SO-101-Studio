@@ -17,9 +17,9 @@ def test_repo_scene_has_radar_base_and_spinning_head_cad_mesh():
     assert base.spin is None and head.spin == "radar"
     assert head.T[:3, 3] == pytest.approx(base.T[:3, 3])
     p = base
-    lo, hi = np.minimum(base.mesh.bounds[0], head.mesh.bounds[0]), np.maximum(base.mesh.bounds[1], head.mesh.bounds[1])  # 두 부품을 합친 값  # 결정 0067 CAD(REQ-088): 서보 축 기준, 센서 앞면이 팔 쪽(-y) 48.7mm, 프로파일 위 판 면 아래 12.6mm부터
-    assert lo.tolist() == pytest.approx([-24.5, -48.7, -12.6], abs=0.1) and hi.tolist() == pytest.approx([24.5, 11.8, 39.3], abs=0.1)
-    assert p.T[:3, 3] == pytest.approx([207.3, 405.5, 0])  # 결정 0067 레이더 서보 축
+    lo, hi = np.minimum(base.mesh.bounds[0], head.mesh.bounds[0]), np.maximum(base.mesh.bounds[1], head.mesh.bounds[1])  # 두 부품을 합친 값  # 결정 0077 최종 STEP: 서보 축 기준, 센서 앞면이 팔 쪽(-y) 48.6mm, OpenRB 고정이 판 면 아래 35.3mm까지
+    assert lo.tolist() == pytest.approx([-31.5, -48.6, -35.3], abs=0.1) and hi.tolist() == pytest.approx([37.1, 22.9, 40.3], abs=0.1)
+    assert p.T[:3, 3] == pytest.approx([208.8, 405.5, 0])  # 결정 0077 레이더 서보 축
 
 
 def test_rpy_and_errors(tmp_path):

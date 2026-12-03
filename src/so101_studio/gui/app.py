@@ -4,14 +4,15 @@ import logging
 import os
 import sys
 import time
+from pathlib import Path
 
 from nicegui import app, background_tasks, run, ui
 
 from ..cli import MUJOCO_MISSING_TEXT, make_driver
-from ..core.config import ArmSelectionError, load_robot_ex
+from ..core.config import ArmSelectionError, _local_default, load_robot_ex
 from ..core.ports import PortChoiceError, list_serial_ports, pick_port
 from ..doctor import doctor
-from . import port_check, scene3d, sensors, theme
+from . import connection, port_check, scene3d, sensors, theme
 from .backend import RUN_MODES, Backend
 from .health import LEVEL_TEXT, describe
 from .pages import (
@@ -198,6 +199,7 @@ def make_root(backend: Backend):
                 top_mode.set_value(backend.mode)
             top_mode.enabled = mine and not backend.task_running()
             top_reconnect.enabled = mine and backend.real is not None and not backend.task_running()
+            top_connect.enabled = mine and not backend.connection_busy()
             top_grip.enabled = mine
             if top_grip.value != backend.arm.cfg.gripper_speed_pct:  # 파라미터 페이지에서 바꿔도 따라간다
                 top_grip.set_value(backend.arm.cfg.gripper_speed_pct)
@@ -245,6 +247,43 @@ def make_root(backend: Backend):
             reason = backend.set_run_mode(mode)
             if reason:
                 ui.notify(reason, type="negative")
+
+        def apply_connection(dialog, kind: str, device: str | None) -> None:
+            """고른 연결로 다시 시작한다(결정 0083을 먼저 내는 방식). 실물이면 local.yaml의 port를 바꾼다."""
+            if backend.owner != client.id or backend.connection_busy():
+                ui.notify("팔이 움직이거나 작업·교시·캘리브레이션 중이거나 보기 전용이라 연결을 바꿀 수 없습니다", type="warning")
+                return
+            if kind != "sim":
+                if not device:
+                    ui.notify("포트를 고르세요", type="warning")
+                    return
+                connection.write_local_port(_local_default(Path("config/robot.yaml")), connection.port_string(kind, device))
+            dialog.close()
+            connection.relaunch(connection.relaunch_argv(list(sys.orig_argv), kind == "sim"))
+            ui.notify("다시 시작합니다. 잠시 뒤 이 화면이 새 연결로 다시 붙습니다", type="info", timeout=0)
+            app.shutdown()
+
+        async def open_connection() -> None:
+            if backend.owner != client.id:
+                ui.notify("보기 전용입니다", type="warning")
+                return
+            saved = backend.arm_info["local"].get("port", "") or ""
+            kind0, dev0 = connection.parse_port(saved)
+            devices = [p["device"] for p in await run.io_bound(list_serial_ports)]
+            options = sorted(set(devices) | ({dev0} if dev0 else set()))
+            with ui.dialog() as dialog, ui.card().classes("gap-3").mark("connect-dialog"):
+                ui.label("연결 바꾸기").classes("card-title")
+                kind = ui.radio(connection.KINDS, value="sim" if backend.real is None else kind0).props("inline").mark("connect-kind")
+                port = ui.select(options, value=dev0 or (options[0] if options else None), label="포트").classes("w-40").mark("connect-port")
+                port.bind_visibility_from(kind, "value", backward=lambda v: v != "sim")
+                ui.label(f"지금: {'실물 ' + saved if backend.real is not None else '시뮬레이션'}. 초음파 연결은 아직 여기서 고르지 않습니다.").classes("page-body")
+                ui.label("프로그램을 다시 시작합니다. 팔은 토크를 켠 채 연결만 끊고, 약 10초 뒤 새 연결로 켭니다. "
+                         "실물에 연결하지 못하면 시뮬레이션으로 켜고 이유를 위에 보입니다.").classes("page-body")
+                ui.label("다시 시작하는 동안 E-STOP 단축키가 듣지 않습니다. 전원 스위치 옆에서 하세요.").classes("page-body text-negative").mark("connect-watch-gap")
+                with ui.row().classes("w-full justify-end gap-2"):
+                    ui.button("취소", on_click=dialog.close).props("outline no-caps")
+                    ui.button("연결(다시 시작)", on_click=lambda: apply_connection(dialog, kind.value, port.value)).props("no-caps").mark("connect-apply")
+            dialog.open()
 
         def set_grip_speed(pct: float) -> None:
             if pct == backend.arm.cfg.gripper_speed_pct or backend.owner != client.id:
@@ -313,6 +352,8 @@ def make_root(backend: Backend):
             top_mode = ui.select(RUN_MODES, value=backend.mode, on_change=lambda e: set_mode(e.value)).props(
                 'dense outlined options-dense aria-label="실행 방식"').classes("w-40").mark("top-run-mode")
             top_reconnect = ui.button(icon="sync", on_click=reconnect_arm).props('flat round color=dark aria-label="다시 연결"').mark("top-reconnect")
+            top_connect = ui.button(icon="cable", on_click=open_connection).props('flat round color=dark aria-label="연결 바꾸기"').mark("top-connect")
+            top_connect.visible = not remote
             ui.button(icon="fact_check", on_click=lambda: show_doctor()).props('flat round color=dark aria-label="점검"').mark("top-doctor")
 
         with drawer, ui.column().classes("w-full gap-0").mark("nav"):

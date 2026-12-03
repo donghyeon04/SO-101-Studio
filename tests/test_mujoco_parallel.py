@@ -158,7 +158,7 @@ def test_wrist_bracket_and_sensor_ride_on_the_parallel_hand(cfg, tmp_path):
                                   f"  - {{name: wrist_bracket, file: {root.as_posix()}/assets/scene/wrist_bracket.stl, attach: gripper_link}}\n", encoding="utf-8")
     m, warns = load_model(load_scene(y / "scene.yaml"), [], base=WS.base, table_z_mm=cfg.table_z_mm, hand="parallel", gripper_width_mm=cfg.gripper_width_mm)
     assert not [w for w in warns if w[0] == "SIM-PART-SKIPPED"]
-    assert m.body("scene:wrist_bracket").mass[0] == pytest.approx(0.0155, abs=0.0005)
+    assert m.body("scene:wrist_bracket").mass[0] == pytest.approx(0.0401, abs=0.0005)  # 결정 0077 브래킷
     assert m.site("wrist_sonar").id >= 0 and m.site("gripper_frame").id >= 0
     parts = {w for w in ("wrist_bracket", "wrist_hcsr04") if mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"scene:{w}_geom") >= 0}
     assert parts == {"wrist_bracket", "wrist_hcsr04"}

@@ -1,4 +1,4 @@
-"""REQ-103(피드백 F1): 그리퍼별 poses.home, 에피소드 시작 자세 poses.episode_start(없으면 home)."""
+"""REQ-103(피드백 F1): 그리퍼별 poses.home, 에피소드 시작 자세 poses.episode_start(없으면 home). 병렬 home의 wrist_roll은 2026-11-28 사용자 지시로 0(#625)."""
 import pytest
 
 from so101_studio.core.config import load_robot, load_workspace
@@ -6,8 +6,8 @@ from so101_studio.core.config import load_robot, load_workspace
 PAR, SJ = load_robot("config/robot.yaml", gripper="parallel"), load_robot("config/robot.yaml", gripper="single_jaw")
 
 
-def test_parallel_home_rolls_the_wrist_and_episode_start_keeps_the_old_home():
-    assert PAR.poses["home"][4] == 90 and PAR.poses["home"][:4] == SJ.poses["home"][:4]
+def test_parallel_home_and_episode_start_keep_the_old_home():
+    assert PAR.poses["home"][4] == 0 and PAR.poses["home"][:4] == SJ.poses["home"][:4]
     assert PAR.episode_start() == SJ.poses["home"] == SJ.episode_start()  # ACT v2·비교 실험의 시작 자세 그대로
     assert {k: PAR.poses[k] for k in ("park", "radar_clear")} == {k: SJ.poses[k] for k in ("park", "radar_clear")}  # 키 단위로 덮으니 robot.yaml 값과 같아야 한다
 
@@ -25,7 +25,7 @@ def test_mujoco_driver_starts_at_episode_start_not_home():
         d.disconnect()
 
 
-def test_home_goes_to_the_rolled_wrist_in_the_kinematic_sim(tmp_path):
+def test_home_goes_to_the_home_wrist_in_the_kinematic_sim(tmp_path):
     from so101_studio.arm.sim_driver import SimDriver
     from so101_studio.service.arm_service import ArmService
 
@@ -33,6 +33,6 @@ def test_home_goes_to_the_rolled_wrist_in_the_kinematic_sim(tmp_path):
     assert s.connect()[0]
     try:
         assert s.home().status == "ok"
-        assert s.driver.read_joints().wrist_roll == pytest.approx(90, abs=0.5)
+        assert s.driver.read_joints().wrist_roll == pytest.approx(PAR.poses["home"][4], abs=0.5)
     finally:
         s.disconnect()

@@ -156,3 +156,35 @@ def test_object_reachable_gives_radar_candidates_the_same_margin_as_the_task(bac
     assert not backend.object_reachable(far)
     monkeypatch.setattr(backend, "source", SimpleNamespace(start_check=lambda *a, **k: None))
     assert backend.object_reachable(far)
+
+
+def test_reconnect_params_apply_without_comm_loss(backend):
+    """gui-spec 12.12 ①: 다시 연결해야 적용되는 값(table_z_mm)을 바꾸면 대기 목록에 오르고, [다시 연결해 적용]이 통신이 멀쩡해도 새 값으로 안전·충돌 모형을 다시 만든다."""
+    before = backend.arm.cfg.table_z_mm
+    backend._reconnect_keys.clear()  # 같은 백엔드를 쓰는 앞 시험이 바꾼 연결 값
+    backend.stop_all()  # 앞 시험의 조그가 남아 있을 수 있다
+    end = time.monotonic() + 3  # 멈춤은 다음 제어 주기에 반영된다
+    while any(a.ctl.state in ("moving", "teleop") for a in backend._arms()) and time.monotonic() < end:
+        time.sleep(0.05)
+    try:
+        reason, timings = backend.set_params({"table_z_mm": before - 5})
+        assert reason is None and timings["table_z_mm"] == "reconnect"
+        assert backend.reconnect_pending() == ["table_z_mm"]
+        reason, _ = backend.apply_reconnect()
+        assert reason is None and backend.reconnect_pending() == []
+        assert backend.sim.safety.table_z_mm == before - 5 and backend.sim.collision.table_z_mm == before - 5
+        assert backend.apply_reconnect()[0]  # 바뀐 값이 없으면 거부
+    finally:
+        backend.set_params({"table_z_mm": before})
+        backend.apply_reconnect()
+
+
+def test_connection_busy_blocks_while_calibrating_or_linkwatch(backend):
+    """gui-spec 12.12: 연결 바꾸기·다시 연결은 캘리브레이션·linkwatch·교시·작업 중에는 막는다."""
+    assert not backend.connection_busy()
+    for flag in ("_calibrating", "_linkwatching", "_us_building"):
+        setattr(backend, flag, True)
+        try:
+            assert backend.connection_busy()
+        finally:
+            setattr(backend, flag, False)

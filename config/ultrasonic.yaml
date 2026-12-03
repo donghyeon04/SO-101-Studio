@@ -1,14 +1,15 @@
 # 초음파 인식 설정 (docs/planning/ultrasonic-spec.md 8.3절). 확인 모드는 하나다(결정 0038). T8은 check.approach_line 옵션, T9(early_stop_cells)는 끈다.
 port: auto                # local.yaml이 우선
 baud: 921600
-ping_gap_ms: 33
+ping_gap_ms: 33          # 팔 센서(CHECK 스트림)·펌웨어 기본 간격
+radar_gap_ms: 60         # 레이더 회전(calibrate·SCAN·RESCAN·prefetch) 측정 간격(결정 0084). B4: 60ms 이상이면 서보 지연 2° 이하
 servo: {driver: pwm}      # pwm = MG90S(GPIO 13) | dxl = OpenRB-150 + XL330(결정 0043, 읽은 각도 ang). 연결할 때 펌웨어에 `driver` 명령으로 알린다
 beam_half_deg: 7.5        # B1 실측으로 고침
 radar:
-  station_mm: {x: 207.3, y: 405.5}   # 결정 0067 CAD(서보 축). H-6 실측으로 고침
+  station_mm: {x: 208.8, y: 405.5}   # 결정 0077 최종 STEP(서보 축). H-6 실측으로 고침
   heading_deg: -90
-  height_mm: 23.2          # 결정 0067 CAD
-  face_offset_mm: 48.7     # 결정 0067: 서보 축 → 송수신기 앞면. 거리는 앞면에서 재므로 위치 계산에 더한다
+  height_mm: 24.2          # 결정 0077 최종 STEP
+  face_offset_mm: 48.6     # 결정 0077: 서보 축 → 송수신기 앞면. 거리는 앞면에서 재므로 위치 계산에 더한다
   sweep: {from_deg: 10, to_deg: 170, step_deg: 4, bounce: true}
   max_mm: 600
   dip_mm: 30
@@ -16,7 +17,7 @@ radar:
   split_mm: 25
   merge_mm: 110
   range_offset_mm: 15
-  prefetch_sweeps: 4
+  prefetch_sweeps: 3      # 결정 0084 뒤 60ms 재실행(ultrasonic-spec 4절): 4바퀴는 놓는 시간(5초)보다 길어 비관 인식 평균이 105초, 3바퀴는 95초. 실물 놓는 시간이 9.8초 이상이면 4
   empty_extra_sweeps: 3   # 첫 1~2바퀴에 후보가 없으면 이만큼 더 돌려 합쳐 다시 판단
   rescan_home: true       # 후보가 없으면 레이더 시야를 가리지 않는 대기 자세로 옮겨 prefetch_sweeps바퀴 다시 본다(RESCAN, 연달아 두 번은 안 함)
   early_start: true
@@ -45,4 +46,4 @@ check:
   line_yaw_alt_deg: [-90, -45, 45, 90]  # 결정 0075: 후보 yaw에 더할 각도들. 도달 범위에 안 드는 선을 손목 각도 둘까지로 나눠 가고, ik_fail이면 다른 각도로 먼저 다시 낸다. []이면 후보 yaw 하나(0065)
   tool_reach_by_gripper:   # 그리퍼 종류별 도달 범위(결정 11-15 기획): 있으면 tool_reach_mm 대신 쓴다. 병렬 손은 H-2 뒤 접근 높이 60 기준 95~230(REQ-090). 범위 밖 점이 경로에 남으면 단계 전체가 ik_fail
     parallel: {min: 95, max: 230}
-arm_sensor_offset_mm: {x: 0.6, y: 66.5, z: 99.5}   # 두 턱 끝 가운데 기준, 결정 0063, #335 (CAD 값, 센서 높이 약 155mm). 도구 프레임(x = 턱이 벌어지는 축), A0 보정으로 고침
+arm_sensor_offset_mm: {x: 0.0, y: 66.5, z: 92.0}   # 두 턱 끝 가운데 기준, 결정 0063·0077 (최종 STEP, z는 HC-SR04 앞면 추정). 도구 프레임(x = 턱이 벌어지는 축), A0 보정으로 고침

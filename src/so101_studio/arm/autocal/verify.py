@@ -4,13 +4,12 @@
 from datetime import date
 from pathlib import Path
 
-from ...arm.kinematics import VALUE_TO_Q
 from ...core.calibration import record_checked, zero_check
 from ...core.types import JointState
 
 SPEED_PCT = 20
-# 그리퍼는 각도가 아니라 값(0~100)이다. URDF의 그리퍼 관절 0°에 해당하는 값(kinematics.VALUE_TO_Q: q = -10 + 1.214 v, 카드 시험에 맞춘 가정)
-GRIPPER_ZERO = -VALUE_TO_Q[0] / VALUE_TO_Q[1]
+# 그리퍼는 각도가 아니라 값(0~100)이다. URDF 그리퍼 관절 0에 해당하는 값은 그리퍼 종류마다 다르다(svc.skills.gripper.zero_value):
+# 단동식은 회전 관절 0°(약 8.237), 병렬은 두 클램프 간격 0(폭 0의 값, REQ-128)
 
 GUIDE = f"""0° 자세 확인: 모든 관절을 속도 {SPEED_PCT}%로 0°로 보낸다.
   1. 팔의 받침을 클램프로 책상에 고정하고, 팔이 닿는 반경 50cm를 비운다. 0° 자세는 팔이 앞으로 곧게 뻗어 작업대 가장자리 밖으로 나간다.
@@ -72,7 +71,7 @@ def run_verify_zero(svc, cfg, *, input_fn=input, out=print, config_dir: Path | N
         # 0° 자세는 팔이 앞으로 곧게 뻗어 끝이 작업대 가장자리 밖으로 나간다(약 y 400mm, 작업대는 390mm까지). 이 이동 동안만 작업대 가장자리 검사를 끈다
         # (관절 한계와 바닥 검사는 그대로, powertest와 같다). 그래서 반경 50cm를 비우라고 안내한다
         with svc.safety.relaxed(check_xy=False):
-            r = svc.move_joints(JointState(0, 0, 0, 0, 0, GRIPPER_ZERO), speed_pct=SPEED_PCT)
+            r = svc.move_joints(JointState(0, 0, 0, 0, 0, svc.skills.gripper.zero_value), speed_pct=SPEED_PCT)
         if r.status != "ok":
             out(f"0° 자세로 가지 못했다: {r.status}. 기록하지 않았다")
             return 1

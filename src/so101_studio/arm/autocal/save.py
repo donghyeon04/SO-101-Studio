@@ -1,4 +1,4 @@
-"""`so101 calibrate --save`: 측정만 모드가 합격한 결과만 EEPROM·LeRobot 캐시·config/calibration에 쓴다 (decisions/0028).
+"""`so101 calibrate --save`: 측정만 모드가 합격한 결과만 EEPROM과 config/calibration 파일 하나에 쓴다(LeRobot도 이 파일을 읽는다, 결정 0085) (decisions/0028).
 팔을 움직이지 않는다(측정은 이미 끝났다). 팔 파일의 physical_limits_deg는 제안만 출력하고 덮지 않는다."""
 import json
 import time
@@ -41,8 +41,8 @@ def _dump(measured: dict[str, dict]) -> str:
                        for n, c in measured.items()}, indent=4)
 
 
-def save_calibration(bus, report: dict, *, cache_path: Path, repo_path: Path, runs_dir: Path, now: datetime | None = None, out=print) -> dict:
-    """합격한 측정 결과를 쓴다. 순서: 검증 -> 이전 파일 .bak.json -> EEPROM 쓰기·다시 읽기 확인(어긋나면 이전 값으로 되돌리고 중단) -> 두 파일 쓰기 -> 기록."""
+def save_calibration(bus, report: dict, *, repo_path: Path, runs_dir: Path, now: datetime | None = None, out=print) -> dict:
+    """합격한 측정 결과를 쓴다. 순서: 검증 -> 이전 파일 .bak.json -> EEPROM 쓰기·다시 읽기 확인(어긋나면 이전 값으로 되돌리고 중단) -> 파일 쓰기 -> 기록."""
     cal_id = report["calibration_id"]
     if not report.get("passed"):
         why = "비교할 기존 캘리브레이션 파일이 없어" if not report.get("has_old", True) else f"기존 값과 차이가 허용(±{report.get('pass_deg', 3):g}°)을 넘어"
@@ -53,7 +53,7 @@ def save_calibration(bus, report: dict, *, cache_path: Path, repo_path: Path, ru
         raise AutoCalibrationError(f"측정 결과의 서보 ID가 연결된 팔과 다르다: {ids}")
     now = now or datetime.now()
     stamp = now.strftime("%Y%m%d-%H%M")
-    previous = next((p for p in (cache_path, repo_path) if p.is_file()), None)
+    previous = repo_path if repo_path.is_file() else None
     backup = None
     if previous:
         backup = repo_path.parent / f"{cal_id}.{stamp}.bak.json"
@@ -73,24 +73,23 @@ def save_calibration(bus, report: dict, *, cache_path: Path, repo_path: Path, ru
         out("EEPROM 쓰기를 확인하지 못해 이전 값으로 되돌린다")
         bus.write_calibration(before)
         raise
-    for path in (cache_path, repo_path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_dump(measured), encoding="utf-8")
+    repo_path.parent.mkdir(parents=True, exist_ok=True)
+    repo_path.write_text(_dump(measured), encoding="utf-8")
     suggestion = physical_limits_suggestion(measured)
     record = {"kind": "autocal-save", "calibration_id": cal_id, "saved_at": now.isoformat(timespec="seconds"), "backup": str(backup) if backup else None,
-              "cache_path": str(cache_path), "repo_path": str(repo_path), "measured_at": report["finished"], "rows": report["rows"],
+              "repo_path": str(repo_path), "measured_at": report["finished"], "rows": report["rows"],
               "mode": report.get("mode", "single"), "runs": report.get("runs", []),
               "physical_limits_deg_suggestion": suggestion}
     runs_dir.mkdir(parents=True, exist_ok=True)
     text = json.dumps(record, indent=2, ensure_ascii=False)
     (runs_dir / f"autocal-save-{cal_id}.json").write_text(text, encoding="utf-8")  # so101 doctor가 읽는다
-    out(f"저장했다: EEPROM, {cache_path}, {repo_path}")
+    out(f"저장했다: EEPROM, {repo_path}")
     out("캘리브레이션 파일이 바뀌었으므로 0° 자세를 다시 확인해야 움직인다: so101 calibrate --verify-zero")
     out("팔 파일 physical_limits_deg 제안(자동으로 바꾸지 않는다, 사람이 확인해 고친다):\n" + "\n".join(f"  {n}: {v}" for n, v in suggestion.items()))
     return record
 
 
-def sync_other_grippers(cfg, measured: dict[str, dict], *, config_dir: Path, cache_dir: Path, arm_file: Path | None, now: datetime | None = None, out=print) -> list[str]:
+def sync_other_grippers(cfg, measured: dict[str, dict], *, config_dir: Path, arm_file: Path | None, now: datetime | None = None, out=print) -> list[str]:
     """그리퍼별 캘리브레이션(arm-software-spec 7.1): 방금 저장한 id 말고 같은 팔의 다른 그리퍼 파일(calibration_id_by_gripper)의 서보 1~5를 같은 값으로 고친다.
     파일마다 .bak.json을 남기고(레포 사본 옆), 서보 6(gripper)은 그 그리퍼 값 그대로 둔다. 고친 id들의 0° 확인 기록(calibration_checked)은 지운다. 고친 id 목록."""
     from ...core.calibration import forget_checked
@@ -98,14 +97,13 @@ def sync_other_grippers(cfg, measured: dict[str, dict], *, config_dir: Path, cac
     stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M")
     changed = []
     for other in sorted(set((getattr(cfg, "calibration_id_by_gripper", None) or {}).values()) - {cfg.calibration_id}):
-        paths = [p for p in (cache_dir / f"{other}.json", config_dir / "calibration" / f"{other}.json") if p.is_file()]
-        if not paths:
+        p = config_dir / "calibration" / f"{other}.json"
+        if not p.is_file():
             continue
-        for p in paths:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            (config_dir / "calibration" / f"{other}.{stamp}{'' if p.parent == config_dir / 'calibration' else '.cache'}.bak.json").write_text(json.dumps(data, indent=4), encoding="utf-8")
-            data.update({n: {k: c[k] for k in ("id", "drive_mode", "homing_offset", "range_min", "range_max")} for n, c in measured.items() if n != "gripper"})
-            p.write_text(json.dumps(data, indent=4), encoding="utf-8")
+        data = json.loads(p.read_text(encoding="utf-8"))
+        (config_dir / "calibration" / f"{other}.{stamp}.bak.json").write_text(json.dumps(data, indent=4), encoding="utf-8")
+        data.update({n: {k: c[k] for k in ("id", "drive_mode", "homing_offset", "range_min", "range_max")} for n, c in measured.items() if n != "gripper"})
+        p.write_text(json.dumps(data, indent=4), encoding="utf-8")
         changed.append(other)
         out(f"다른 그리퍼 파일 {other}의 서보 1~5도 같은 값으로 고쳤다(.bak.json 남김, 서보 6은 그대로)")
     if changed and arm_file is not None and arm_file.is_file():

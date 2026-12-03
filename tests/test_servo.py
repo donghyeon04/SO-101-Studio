@@ -18,8 +18,8 @@ WS = load_workspace("tests/workspace_600x400.yaml")
 HOME = JointState(*CFG.poses["home"])
 
 
-def make(tmp_path, speed=100, **sim_kw):
-    s = ArmService(SimDriver(sim_kw.pop("home", CFG.poses["home"]), **sim_kw), CFG, WS, speed_pct=speed, log_root=str(tmp_path))
+def make(tmp_path, speed=100, cfg=CFG, **sim_kw):
+    s = ArmService(SimDriver(sim_kw.pop("home", cfg.poses["home"]), **sim_kw), cfg, WS, speed_pct=speed, log_root=str(tmp_path))
     ok, msg = s.connect()
     assert ok, msg
     return s
@@ -101,7 +101,7 @@ def test_25hz_goal_stream_ends_within_1_deg_of_the_last_goal(svc):
 
 
 def test_closing_gripper_goal_turns_on_contact_and_holds_at_contact_plus_preload(tmp_path):
-    s = make(tmp_path, speed=30, home=[*CFG.poses["home"][:5], 60.0], grip_block=30.0)  # 30 아래로는 닫히지 않는다(물체)
+    s = make(tmp_path, speed=30, home=[*CFG.poses["home"][:5], 60.0], grip_block=30.0, cfg=replace(CFG, blocked_grip_units=10.0))  # 30 아래로는 닫히지 않는다(물체). 막힘 문턱은 옛 기본 10(parallel.yaml 실측 30이면 지연 약 29라 걸리지 않는다)
     try:
         lo = CFG.joint_limits_deg["gripper"][0]
         start = s.driver.read_joints()

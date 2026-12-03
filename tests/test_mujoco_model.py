@@ -100,13 +100,13 @@ def test_parallel_hand_gets_wrist_mass_inertia_and_sonar_site(tmp_path):
     m, warns = load_model(load_scene(_write(tmp_path)), [], base=WS.base, table_z_mm=CFG.table_z_mm, parallel_hand=True)
     assert not [w for w in warns if w[0] == "SIM-PART-SKIPPED"]
     b = m.body("scene:wrist_bracket")
-    assert b.mass[0] == pytest.approx(0.0155, abs=0.0005)  # parts_eval 합계 15.5 g
-    assert np.allclose(b.ipos * 1000, [0, -62.2, -19.2], atol=0.3)
-    assert b.inertia.min() > 0 and b.inertia.max() < 1e-5  # kg·m², 수 천 g·mm² 크기
+    assert b.mass[0] == pytest.approx(0.0401, abs=0.0005)  # parts_eval 합계 40.1 g(결정 0077 브래킷)
+    assert np.allclose(b.ipos * 1000, [-0.5, -43.4, -18.6], atol=0.3)  # 브래킷 31.6 g + 센서 8.5 g 무게 중심(결정 0077)
+    assert b.inertia.min() > 0 and b.inertia.max() < 1e-4  # kg·m², 수만 g·mm² 크기(40 g, 길이 92mm 브래킷)
     assert m.body("scene:wrist_hcsr04").mass[0] == 0
     gripper_mass = m.body("gripper").subtreemass[0]
     base_m, _ = load_model(None, [], base=WS.base, table_z_mm=CFG.table_z_mm)
-    assert gripper_mass - base_m.body("gripper").subtreemass[0] == pytest.approx(0.0155, abs=0.0005)
+    assert gripper_mass - base_m.body("gripper").subtreemass[0] == pytest.approx(0.0401, abs=0.0005)
     site = m.site("wrist_sonar")
     assert np.allclose(site.pos * 1000, [0, -66.5, -32.3], atol=1e-6)
     d = mujoco.MjData(m)
@@ -131,8 +131,6 @@ def test_menagerie_camera_mount_is_removed(model):
 
 def test_new_j1_mount_replaces_the_old_base_plate():
     """결정 0067(H-3 ①): 옛 받침 visual(base_so101_v2)은 없고, 새 받침 메쉬와 충돌 상자가 있다. 충돌 상자 바닥은 작업 면(아래 핀은 뺀다)."""
-    import mujoco
-
     from so101_studio.arm.mujoco_model import load_model
 
     m, _ = load_model(base=load_workspace("config/workspace.yaml").base, table_z_mm=-2.9)
@@ -140,7 +138,10 @@ def test_new_j1_mount_replaces_the_old_base_plate():
     g = m.geom("base_mount_box").id
     bottom = m.geom_pos[g][2] - m.geom_size[g][2]
     assert abs(bottom * 1000 - (-2.9)) < 0.01 and m.geom("base_mount_visual").contype == 0
-    assert mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "base_box") >= 0
+    lo, hi = (m.geom_pos[g] - m.geom_size[g]) * 1000, (m.geom_pos[g] + m.geom_size[g]) * 1000
+    assert np.allclose([lo[0], lo[1], hi[0], hi[1], hi[2]], [-23.0, -52.1, 57.2, 52.5, 21.1], atol=0.2)  # 결정 0077: 판 위 고정판까지, 위는 J1 모터 밑면
+    b = m.geom("base_box").id
+    assert (m.geom_pos[b][2] - m.geom_size[b][2]) * 1000 > hi[2]  # 모터 홀더 상자는 받침 상자 위(겹치지 않음)
 
 
 def test_radar_split_into_base_and_head_loads_as_two_fixed_bodies(tmp_path):

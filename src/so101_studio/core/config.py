@@ -1,6 +1,6 @@
 """config/*.yaml 읽기 (draccus, LeRobot과 같은 방식)."""
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import draccus
@@ -34,6 +34,7 @@ class RobotConfig:
     gripper_acceleration: int = 25  # 그리퍼는 접촉 감지(명령-실측 지연)를 이 값에서 맞췄으므로 팔 관절과 따로 둔다
     joint_v_max_deg_s: float = 90
     tool_v_max_mm_s: float = 100
+    path_roll_v_max_deg_s: float = 20  # follow_path 손목 회전 속도 상한(°/s). 넘으면 접근을 따로 떼어 느리게 간다
     approach_height_mm: float = 80
     home_lift_mm: float = 80  # 홈 바로 가기가 막히면 TCP를 작업대 면 위 이 높이까지 수직으로 올린 뒤 홈으로(REQ-104, 위에서부터 10mm씩 낮춰 처음 되는 높이)
     grasp_height_mm: float = 15
@@ -98,6 +99,7 @@ class RobotConfig:
     joint_offsets_deg: dict[str, float] = field(default_factory=dict)
     display_offsets_deg: dict[str, float] = field(default_factory=dict)  # 3D 표시에만 더하는 관절 보정(도). IK·집기·MuJoCo는 그대로. 실물 조립이 URDF와 다를 때 3D를 실물에 맞춘다
     joint_limits_deg: dict[str, list[float]] = field(default_factory=dict)
+    hardware: dict = field(default_factory=dict)  # 실물 팔(ArmDriver)에만 걸리는 값(RobotConfig 필드 이름: 값). for_hardware()가 덮는다. 시뮬레이션(MuJoCo·가상 팔·초음파 벤치마크)에는 걸리지 않는다
     poses: dict[str, list[float]] = field(default_factory=dict)
     arm_name: str = ""  # 고른 팔 파일 이름(config/arms/<이름>.yaml). 비어 있으면 팔 파일 없이 robot.yaml만 읽은 것 (decisions/0027)
     board_serial: str = ""  # 이 팔의 USB 시리얼 보드 시리얼 번호
@@ -159,6 +161,28 @@ class WorkspaceConfig:
         """집기 범위: 로봇 원점에서 손끝을 수직 아래로 내려 집을 수 있는 반경 {min, max}. 작업 실행과 물체 판정(task/policy.reachable, pick_and_place의 범위 검사)이 쓴다.
         손끝 방향이 자유로운 직접 조작·조그의 움직임 범위와는 다르다(ArmService.reach_ranges). 파일의 키 이름은 호환 때문에 reach_mm다."""
         return self.reach_mm
+
+
+@dataclass
+class DemoObjects:
+    """config/demo_objects.yaml (결정 0090, arm-software-spec 11.3.6). objects 항목: id, width_mm, length_mm, height_mm, slot{x_mm, y_mm, yaw_deg}."""
+    demo_objects: bool = False
+    match: dict = field(default_factory=dict)  # chord_tol_mm, ambiguous_mm, angle_step_deg
+    objects: list[dict] = field(default_factory=list)
+    pick_x_max_mm: float | None = None  # 작업대 x가 이보다 큰 후보는 DECIDE에서 고르지 않는다. None이면 제한 없음
+
+    def ignore_zones(self, safety_margin_mm: float) -> list[tuple[float, float, float]]:
+        """자리마다 원 (x, y, 반경 = 몸체 반 대각선 + safety_margin_mm): 놓은 물체를 다시 후보로 보지 않게."""
+        return [(float(o["slot"]["x_mm"]), float(o["slot"]["y_mm"]), math.hypot(o["width_mm"], o["length_mm"]) / 2.0 + safety_margin_mm)
+                for o in self.objects]
+
+
+def load_demo_objects(path: str | Path = "config/demo_objects.yaml") -> DemoObjects | None:
+    """시연 목록. 파일이 없거나 demo_objects: off면 None(지금 동작)."""
+    if not Path(path).exists():
+        return None
+    demo = _load(DemoObjects, path)
+    return demo if demo.demo_objects else None
 
 
 def _read_yaml(path: Path) -> dict:
@@ -243,6 +267,12 @@ def load_robot_ex(path: str | Path = "config/robot.yaml", arm: str | None = None
 def load_robot(path: str | Path = "config/robot.yaml", arm: str | None = None, serials=(), arms_dir: str | Path | None = None,
                local_path: str | Path | None = None, gripper: str | None = None) -> RobotConfig:
     return load_robot_ex(path, arm, serials, arms_dir, local_path, gripper)[0]
+
+
+def for_hardware(cfg: RobotConfig) -> RobotConfig:
+    """실물 팔에 쓸 설정: cfg.hardware의 값(손목 영점 보정의 offset·한계·자세, 12-03)을 덮어 쓴다. 시뮬레이션에는 서보 이음매가 없어 덮지 않는다.
+    실물 ArmDriver를 만드는 곳(cli.make_driver)과 실물을 쓰는 서비스·GUI가 부른다. 여러 번 불러도 같다."""
+    return replace(cfg, **cfg.hardware) if cfg.hardware else cfg
 
 
 def load_workspace(path: str | Path = "config/workspace.yaml") -> WorkspaceConfig:

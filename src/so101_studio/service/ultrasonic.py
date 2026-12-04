@@ -38,6 +38,12 @@ def make_ultrasonic_source(arm, *, sim: bool, port: str | None = None, radar: di
     """UltrasonicSource를 만든다. bus는 TaskRunner가 Studio.bus로 이어 준다. 센서 오프셋은 TaskRunner가 시작할 때 arm에 넘긴다."""
     cfg = load_config(radar=radar, gripper=getattr(getattr(arm, "cfg", None), "gripper", None))  # 그리퍼별 check.tool_reach_mm
     if not sim:
+        if real := cfg.get("arm_sensor_offset_real_mm"):  # 실물만 덮는 키(시뮬레이션·벤치마크 숫자는 그대로)
+            cfg["arm_sensor_offset_mm"] = type(cfg)({**cfg.arm_sensor_offset_mm, **real})
+        if sh := cfg.get("size_beam_half_deg_real"):
+            cfg.check["size_beam_half_deg"] = sh
+        if lm := cfg.get("line_mm_real"):
+            cfg.check["line_mm"] = lm
         port = port or cfg.port
         if port in (None, "auto"):
             raise SystemExit("초음파 포트를 모른다: --us-port COMx 로 지정한다")

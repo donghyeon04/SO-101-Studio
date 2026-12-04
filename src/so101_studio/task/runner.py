@@ -2,21 +2,28 @@
 IDLE -> PREPARE -> SCAN -> DECIDE -> PICK -> PLACE -> (물체 하나마다 다시 PREPARE) ... -> DONE
 확인 기능이 있는 인식 방식(CheckableSource, 초음파)이면 DECIDE 뒤에 CHECK, 후보가 없을 때 RESCAN이 더해진다 (ultrasonic-spec.md 2절, REQ-025)."""
 import contextlib
+import math
 import time
 from collections.abc import Callable
 
 from ..core.events import EventBus
-from ..core.types import TaskEvent
+from ..core.types import DetectedObject, TaskEvent
+from ..perception.ultrasonic.demo_match import match_demo
 from .policy import choose, explain, reachable
 from .trail import PoseTrail
 
 MAX_CYCLES = 20  # 사이클 상한
 MAX_CONSECUTIVE_FAILS = 3  # 같은 물체를 연속으로 이만큼 실패하면 끝낸다
+MAX_DEMO_SKIPS = 6  # 시연 목록에 안 맞아 연속으로 이만큼 건너뛰면 끝낸다(후보를 지우지 않아 RESCAN이 끝없이 돌 수 있다)
+
+OUT_OF_REACH_SPOT_MM = 40.0  # 확정 위치가 집기 범위 밖이던 자리 둘레: 레이더가 같은 물체를 새 id로 다시 내도 고르지 않는다
 
 
 class TaskRunner:
-    def __init__(self, skills, source, ws, bus: EventBus | None = None, zone: str = "right", accept_no_object: bool = False, arm=None):
+    def __init__(self, skills, source, ws, bus: EventBus | None = None, zone: str = "right", accept_no_object: bool = False, arm=None, demo=None):
         self.skills, self.source, self.ws, self.zone = skills, source, ws, zone
+        self.demo = demo  # core.config.DemoObjects: 확인 기능이 있는 인식 방식에서만 CHECK 결과를 목록과 맞춘다(11.3.6, 결정 0090). None이면 지금 동작
+        self._used: set[str] = set()  # 이번 실행에서 놓기까지 ok인 시연 물체 id
         self.arm = arm  # CHECK가 follow_path를 부를 ArmService. 확인 기능이 없는 인식 방식은 필요 없다
         self.accept_no_object = accept_no_object  # 물체 없이 동작만 보일 때(dry-run): 접촉이 없어도(no_object) 성공으로 보고 이어간다
         self.bus = bus or EventBus()
@@ -91,7 +98,8 @@ class TaskRunner:
         """배출 구역을 인식 소스의 ignore_zones로 넘긴다(소스가 따로 가진 영역은 남기고 전에 넘긴 배출 구역만 바꾼다). 실행 시작과 작업대 설정을 다시 읽을 때 부른다."""
         if not hasattr(self.source, "ignore_zones"):
             return
-        self.source.ignore_zones = [z for z in self.source.ignore_zones if z not in self._auto_zones] + (auto := self.ws.ignore_zones())
+        auto = self.ws.ignore_zones() + (self.demo.ignore_zones(self.ws.safety_margin_mm) if self.demo else [])
+        self.source.ignore_zones = [z for z in self.source.ignore_zones if z not in self._auto_zones] + auto
         self._auto_zones = auto
 
     def _begin_checkable(self) -> None:
@@ -100,6 +108,9 @@ class TaskRunner:
         if getattr(self.source, "bus", 1) is None:
             self.source.bus = self.bus  # us.* 이벤트가 Studio.bus로 나간다 (GUI가 구독)
         self.arm.set_sensor_offset(dict(self.source.cfg.arm_sensor_offset_mm))
+        src = self.source
+        if (lg := getattr(self.arm, "logger", None)) and getattr(src, "record_dir", 0) in (None, getattr(src, "_auto_record_dir", None)):
+            src.record_dir = src._auto_record_dir = lg.dir  # 실행 폴더에 scans/·checks/ 원자료를 남긴다. 표시는 소스에 둔다: GUI는 다시 연결해도 소스를 그대로 쓰고 TaskRunner만 새로 만든다(정답 기록이 지정한 폴더는 건드리지 않는다)
         self.refresh_ignore_zones()
         self.source.begin_cycle()
         self._trail = getattr(self.arm, "trail", None) or PoseTrail(self.arm)  # 가상 ESP32가 쓰는 기록이 있으면 그것을 같이 쓴다
@@ -139,6 +150,25 @@ class TaskRunner:
             self._cand_ready = True
         return self._check(cand)
 
+    def _demo_object(self, res: DetectedObject):
+        """CHECK 결과를 시연 목록과 맞춘다. (맞춘 DetectedObject | None, 목록 항목 | None, match_demo의 info). 크기는 목록, 위치·신뢰도는 CHECK 값(모호하면 낮춘다)."""
+        info: dict = {}
+        m = match_demo(res, self.demo.objects, self._used, info=info, **self.demo.match)
+        if code := info.get("event"):  # US-MATCH-AMBIG | US-MATCH-SKIP: match_demo는 순수 함수라 발행은 여기서
+            emit = getattr(getattr(self.skills, "ctl", None), "_emit", None)
+            if emit:
+                emit("us_match", "WARN", code, {"candidate": res.id, "matched": m and m[0], **{k: info.get(k) for k in ("reason", "c3", "c4", "phi", "errors")}})
+        if m is None:
+            return None, None, info
+        item = next(o for o in self.demo.objects if o["id"] == m[0])
+        return DetectedObject(id=item["id"], x_mm=res.x_mm, y_mm=res.y_mm, angle_deg=m[1], width_mm=float(item["width_mm"]), length_mm=float(item["length_mm"]),
+                              confidence=max(res.confidence + info.get("confidence_delta", 0.0), 0.0), source=res.source, height_mm=float(item["height_mm"])), item, info
+
+    def _pick(self, obj, item):
+        if item is None:
+            return self.skills.pick(obj, self.skills.place_targets(zone=self.zone))
+        return self.skills.pick(obj, [(item["slot"]["x_mm"], item["slot"]["y_mm"])], width_only=True)
+
     def _skip(self, obj, r) -> None:
         """다시 집어도 소용없는 이유(height_required)로 이 물체를 건너뛴다: 이유를 PICK 이벤트에 남기고 이번 작업에서는 다시 고르지 않는다 (GUI가 보인다)."""
         self.skipped[obj.id] = getattr(r, "reason", None) or r.status
@@ -160,8 +190,10 @@ class TaskRunner:
     def run(self, step_mode: bool = False) -> dict:
         self._step_mode, self._stop = step_mode, False
         self.picked, self.failed, self.cycles, self.skipped = [], [], 0, {}
+        self._far: list[tuple[float, float]] = []  # 이번 실행에서 확정 위치가 집기 범위 밖이던 후보·확정 자리. 옮겨 놓은 물체를 다시 보려면 실행을 다시 시작한다
         self.source.connect()
         chk = hasattr(self.source, "start_check")
+        self._used = set()
         if chk:
             self._begin_checkable()
         try:
@@ -172,6 +204,7 @@ class TaskRunner:
 
     def _loop(self, chk: bool) -> dict:
         fails, drops, rescan_next = {}, 0, False  # drops: 이번 실행에서 놓기 직전 떨어뜨린 수(6.6 쥠 다시 확인)
+        misses = 0  # 시연 목록에 안 맞아 연속으로 건너뛴 CHECK 수
         prepare = True  # 초음파는 radar_clear로 가는 PREPARE를 첫 사이클·RESCAN·집기 실패 뒤에만 한다. PLACE 뒤에는 바로 SCAN (system-architecture 5절)
         while True:
             if self.cycles >= MAX_CYCLES:
@@ -199,10 +232,12 @@ class TaskRunner:
                 if chk and self.source.give_up:
                     self._emit("DONE", result="give_up")
                     return self._end("give_up")
-                objs = [o for o in scan.objects if o.id not in dropped and o.id not in self.skipped]
+                objs = [o for o in scan.objects if o.id not in dropped and o.id not in self.skipped
+                        and not any(math.dist((o.x_mm, o.y_mm), p) <= OUT_OF_REACH_SPOT_MM for p in self._far)]
                 # 확인 전 레이더 후보는 가까운 면 쪽으로 치우쳐 실제보다 멀게 보인다: 최대 반경에 여유를 두고 고르고, 집는 범위는 CHECK 뒤 확정 위치로 다시 본다 (REQ-065)
-                obj = choose(objs, self.ws, unconfirmed=chk)
-                self._emit("DECIDE", detail_n=len(objs), scan_s=scan.duration_s, **explain(objs, self.ws, obj, unconfirmed=chk))
+                x_max = self.demo.pick_x_max_mm if chk and self.demo else None  # 놓는 구역 쪽 후보는 CHECK하지 않는다(11.3.6)
+                obj, item = choose(objs, self.ws, unconfirmed=chk, x_max_mm=x_max), None  # item: 맞춘 시연 목록 항목
+                self._emit("DECIDE", detail_n=len(objs), scan_s=scan.duration_s, **explain(objs, self.ws, obj, unconfirmed=chk, x_max_mm=x_max))
                 if obj is None:
                     if chk and not rescanned and self._rescan_enabled():  # 연달아 두 번은 안 한다
                         rescanned = True
@@ -216,7 +251,7 @@ class TaskRunner:
                         continue
                     self._emit("DONE", result="no_objects")
                     return self._end("no_objects")
-                rescanned = False
+                was_rescanned, rescanned = rescanned, False
                 if not chk:
                     break
                 self._emit("CHECK", obj.id)
@@ -226,20 +261,33 @@ class TaskRunner:
                 res, status = self._check(obj)
                 if status == "aborted":
                     return self._end("STOPPED") if self._stopped() else self._fault("check")
-                if res is not None and not reachable(res, self.ws):  # 확정 위치가 집기 범위 밖: 집지 않는다
+                if res is not None and not reachable(res, self.ws):  # 확정 위치가 집기 범위 밖: 집지 않고 그 자리를 다시 확인하지 않는다
+                    self._far += [(obj.x_mm, obj.y_mm), (res.x_mm, res.y_mm)]  # 둘 다: 레이더 후보는 확정 위치와 40mm 가까이 어긋난다
                     res, status = None, "unreachable"
-                self._emit("CHECK", obj.id, result=status, duration_s=time.time() - t0)
+                detail = {}
+                if res is not None and self.demo is not None:
+                    res, item, info = self._demo_object(res)
+                    detail = {"demo_id": item and item["id"]}  # None = 목록에 없거나 이미 옮긴 물체라 건너뜀(status는 ok 그대로)
+                    if item is None:
+                        detail["demo_reason"] = info.get("reason")  # already_moved | foreign | one_chord
+                    misses = 0 if item else misses + 1
+                    if item is None:
+                        rescanned = was_rescanned  # 후보를 지우지 않으니 건너뜀은 RESCAN을 다시 열지 않는다
+                self._emit("CHECK", obj.id, result=status, duration_s=time.time() - t0, **detail)
                 self.pace("check_done", None)
                 if res is not None:
                     obj = res
                     break
+                if misses >= MAX_DEMO_SKIPS:
+                    self._emit("DONE", result="no_demo_match")
+                    return self._end("no_demo_match")
                 dropped.add(obj.id)  # 물체가 없거나 못 갔다: 이 후보를 빼고 남은 후보로 다시 DECIDE
             self.cycles += 1
             self._emit("PICK", obj.id)
             self.pace("pick", None)  # 기다리는 동안 누른 정지를 집기 전에 본다
             if self._stopped():
                 return self._end("STOPPED")
-            r = self.skills.pick(obj, self.skills.place_targets(zone=self.zone))
+            r = self._pick(obj, item)
             retry = True
             if not self._ok(r):  # 재시도 1회
                 if self._stop:
@@ -251,6 +299,9 @@ class TaskRunner:
                     obj2, ended = self._recheck_height(obj)  # 수직으로만 집는 후보는 한 번 더 CHECK해 높이를 다시 잰다 (결정 0052)
                     if ended is not None:
                         return ended
+                    if obj2 is not None and item is not None:
+                        obj2, item2, _ = self._demo_object(obj2)
+                        item = item2 or item
                     if obj2 is None:  # 다시 CHECK에서 물체가 없다/못 갔다: 같은 후보로 다시 집지 않고 실패로 센다
                         retry = False
                     else:
@@ -260,7 +311,7 @@ class TaskRunner:
                     self._skip(obj, r)
                     continue
                 if retry:
-                    r = self.skills.pick(obj, self.skills.place_targets(zone=self.zone))
+                    r = self._pick(obj, item)
             if not self._ok(r):
                 fails[obj.id] = fails.get(obj.id, 0) + 1
                 self.failed.append(obj.id)
@@ -278,7 +329,7 @@ class TaskRunner:
             prefetched = chk and self.prefetch_enabled
             if prefetched:
                 self.source.prefetch(self._trail.links_at)  # 놓는 동안 레이더가 다음 후보를 미리 찾는다
-            r = self.skills.place(self.zone)
+            r = self.skills.place(self.zone) if item is None else self.skills.place_at(item["slot"]["x_mm"], item["slot"]["y_mm"], yaw=item["slot"]["yaw_deg"])
             if r.status == "stopped" and (r.reason or "").startswith("dropped"):  # 운반 중 빠졌다(6.6): FAULT가 아니다
                 if self._stopped():
                     return self._end("STOPPED")
@@ -297,5 +348,7 @@ class TaskRunner:
                 return self._fault("place")
             fails.pop(obj.id, None)
             self.picked.append(obj.id)
+            if item is not None:
+                self._used.add(item["id"])
             self.source.notify_picked(obj.id)
             self._emit("PLACE", obj.id, result="ok", duration_s=r.duration_s, **self._placed())

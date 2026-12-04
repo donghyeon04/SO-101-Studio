@@ -27,6 +27,7 @@ RELEASE_SAG_MARGIN_MM = 8.0  # 놓는 순간 낮은 턱 끝은 tip_floor_mm + �
 FINE_SLOT_MM = 5.0  # 기본 칸에 물체가 안 들어갈 때 같은 구역 안에서 쓰는 촘촘한 후보 간격
 RECT_MARGIN_MM = 10.0  # 놓인 물체 사이 최소 간격(MIN_CLEARANCE_MM). 더 벌리면 구역 w100×h80에 3개가 안 들어간다
 LIFT_MARGIN_MM = 10.0  # 놓은 뒤 상승의 최소 = 물체 높이 + 이 값 (11.3.3)
+CARRY_MARGIN_MM = 25.0  # 운반: 쥔 물체 바닥을 가장 높은 물체 윗면보다 이만큼 위로(12-04 실물 간섭, 사용자 요청)
 LIFT_UNKNOWN_EXTRA_MM = 30.0  # 물체 높이를 모르면 t_g + 이 값
 NEIGHBOUR_H_MM = 40.0  # 이웃 물체 높이를 모를 때 가정하는 높이: 이보다 낮게 지나는 두 턱 끝은 알려진 물체와의 거리를 본다
 ROUTES = ("tilted", "released_then_tilted", "fixed_tilt")
@@ -48,6 +49,14 @@ def _rects_overlap(a: tuple, b: tuple, margin: float) -> bool:
         if max(pa) + margin <= min(pb) + 1e-6 or max(pb) + margin <= min(pa) + 1e-6:  # 부동소수 오차 허용
             return False
     return True
+
+
+def _rect_gap(p, r: tuple) -> float:
+    """점 (x, y)와 회전한 사각형 (cx, cy, 폭, 길이, 길이 방향 각도°) 사이 거리(안이면 0). 각도 규칙은 _rects_overlap과 같다."""
+    cx, cy, w, l, ang = r
+    c, s = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+    dx, dy = float(p[0]) - cx, float(p[1]) - cy
+    return math.hypot(max(abs(c * dx + s * dy) - l / 2, 0.0), max(abs(c * dy - s * dx) - w / 2, 0.0))
 
 
 DROPPED_REASON = "dropped: 놓기 직전 턱이 비었다"  # 쥠 다시 확인(6.6). 작업 실행은 startswith("dropped")로 가른다
@@ -220,12 +229,12 @@ class Skills:
         z = self.ws.drop_zones[zone]
         return self.ws.zone_slots(zone) or [(float(z["x_mm"]), float(z["y_mm"]))]
 
-    def _approach(self, obj: DetectedObject, place_targets):
+    def _approach(self, obj: DetectedObject, place_targets, width_only: bool = False):
         """접근 각도 후보 고르기(6.6.1). 병렬 + grasp_approach auto + 높이를 앎 + 놓을 곳이 있을 때만 β > 0 후보 가운데 통과한 것을 순서대로 골라 돌려준다. 없으면 None(수직, 6.6)."""
         cfg = self.cfg
         if self.gripper.name != "parallel" or cfg.grasp_approach != "auto" or obj.height_mm <= 0 or not place_targets:
             return None
-        plans = [p for face, D, n in approach.faces(obj.angle_deg, obj.width_mm, obj.length_mm)
+        plans = [p for face, D, n in approach.faces(obj.angle_deg, obj.width_mm, obj.length_mm) if face == "width" or not width_only
                  for beta in cfg.grasp_approach_tilts_deg if beta > 0 and D > cfg.grasp_approach_min_width_mm  # 좁은 면 쌍은 기울이지 않는다(6.6.1, M5 거짓 성공 21)
                  and (p := self._tilted_pick_plan(obj, face, D, n, float(beta))) is not None]
         cur = self._q().wrist_roll
@@ -535,13 +544,17 @@ class Skills:
             g += 2.0
         return hi
 
+    def start_gap(self, obj: DetectedObject, tilt_ok: bool) -> float:
+        """집기 시작 벌림 G(mm). max 정책(기본, 결정 0088)은 폭·높이를 알아도 늘 grasp_max_open_mm, fit이면 폭을 알 때 폭 + 여유(모르면 최대)."""
+        if self.cfg.grasp_open_policy == "max" or obj.width_mm <= 0:
+            return self.cfg.grasp_max_open_mm
+        return obj.width_mm + self.cfg.gripper_margin_mm
+
     def _plan_pick(self, obj: DetectedObject, yaw: float, m: tuple[float, float], tilt_ok: bool):
         """집기 계획(틈·집는 높이·접근·하강·닫는 경로). 풀리면 SimpleNamespace, 못 풀면 MotionResult(out_of_bounds | ik_fail)."""
         known = obj.width_mm > 0
         gap_min = min(mm for _, mm in self.cfg.gripper_width_mm)
-        gap0 = self.cfg.grasp_max_open_mm if self.cfg.grasp_open_policy == "max" or not known else obj.width_mm + self.cfg.gripper_margin_mm
-        if known and obj.height_mm > 0 and self.cfg.grasp_open_policy == "max":
-            gap0 = self._needed_gap(obj, tilt_ok)  # 폭과 높이를 알면 필요한 만큼만 벌린다(최대 벌림은 턱 끝이 책상에 가장 가깝게 내려간다, REQ-036)
+        gap0 = self.start_gap(obj, tilt_ok)  # 12-04 사용자 지시(결정 0088): max 정책은 폭·높이를 알아도 늘 최대로 벌린다(CHECK 폭 오차로 좁게 벌리면 위치가 조금만 달라도 못 집는다). 턱 끝이 위 모서리를 치면 _grasp_height가 집는 높이를 올린다
         gap_end = max(obj.width_mm - 10.0, gap_min) if known else gap_min  # 알면 폭보다 10mm 더 조이는 지점까지(접촉 감지에 필요한 명령 차이), 모르면 끝까지
         v0, v_end = self.gripper_for_width(gap0), self.gripper_for_width(gap_end)
         ox, oy = obj.x_mm + self.cfg.grasp_bias_mm * m[0], obj.y_mm + self.cfg.grasp_bias_mm * m[1]
@@ -565,14 +578,14 @@ class Skills:
             return fail
         return SimpleNamespace(gap0=gap0, gap_end=gap_end, v0=v0, v_end=v_end, t=t, q_hover=q_hover, down=down, closing=closing)
 
-    def pick(self, obj: DetectedObject, place_targets: list[tuple[float, float]] | None = None) -> MotionResult:
+    def pick(self, obj: DetectedObject, place_targets: list[tuple[float, float]] | None = None, width_only: bool = False) -> MotionResult:
         """고정 턱 1개 + 가동 턱 1개. URDF 기하(결정 0009, 0010, 0011): 기준점(gripper_frame)은 고정 턱 안쪽 면 위에 있고 가동 턱은 +m 쪽이다.
         (1) 틈을 최대로 벌리고(기본), 두 턱 끝의 중간점이 물체에 오도록 손 위치를 정해 내려간다(NVIDIA 포럼의 grasp_center 방식),
         (2) 턱 축이 팔이 뻗은 방향이면 손을 기울여 V자를 대칭에 가깝게 만들고, 닫을수록 기울기를 푼다,
         기울인 계획이 손목 한계로 안 풀리면(ik_fail) 높이를 알 때만 수직으로 틈·높이를 다시 계산해 한 번 더 한다 (REQ-055),
         (3) 닫을 때 중간점이 물체 중심에 머물도록 손을 같이 보낸다(F1 Hand '닫으며 중심 쪽으로 이동'),
         (4) 그리퍼가 명령보다 앞서 멈추면(접촉) 그 자리에서 정지한다. 물체 크기를 몰라도 된다.
-        병렬 그리퍼 + grasp_approach auto면 기울기 후보를 고른다(6.6.1). place_targets(놓을 점 목록)가 없으면 수직이다."""
+        병렬 그리퍼 + grasp_approach auto면 기울기 후보를 고른다(6.6.1). place_targets(놓을 점 목록)가 없으면 수직이다. width_only면 폭 면만 문다(시연 물체, 11.3.6)."""
         self.placed = [o for o in self.placed if math.hypot(o[0] - obj.x_mm, o[1] - obj.y_mm) > 40.0]  # 집어 간 물체는 더 이상 장애물이 아니다
         self.placed_angle = {k: v for k, v in self.placed_angle.items() if math.hypot(k[0] - obj.x_mm, k[1] - obj.y_mm) > 40.0}
         self.placed_size = {k: v for k, v in self.placed_size.items() if math.hypot(k[0] - obj.x_mm, k[1] - obj.y_mm) > 40.0}
@@ -584,7 +597,7 @@ class Skills:
         tilt_ok = self._tilt_ok(obj, yaw)
         self._box_after_low_lift = None
         self.last_pick_info = None
-        appr = self._approach(obj, place_targets)  # 병렬 기운 접근(6.6.1), 없으면 None(수직)
+        appr = self._approach(obj, place_targets, width_only)  # 병렬 기운 접근(6.6.1), 없으면 None(수직)
         self.last_pick_tilted = tilt_ok or appr is not None
         height_required = MotionResult("height_required", 0.0, ToolPose(0, 0, 0, 0), reason=HEIGHT_REQUIRED_REASON)
         if appr is not None:
@@ -604,8 +617,13 @@ class Skills:
                 self.last_pick_tilted = False
                 return height_required
         yaw_alt = None
-        if appr is None and not isinstance(plan, MotionResult) and (why := self._self_block(plan)):  # 손–몸 자기 접촉이면 같은 파지의 다른 손목 방향으로 (11.2 REQ-120)
-            plan = MotionResult("out_of_bounds", 0.0, ToolPose(0, 0, 0, 0), reason=why)  # 모두 막히면 첫 후보의 이유
+        # 손–몸 자기 접촉(11.2 REQ-120)이거나 손목 한계로 안 풀리면(ik_fail: 서보 이음매가 yaw 근처에 있을 때, 손목 영점 보정 12-03) 같은 파지의 다른 손목 방향으로
+        lo_r, hi_r = self.cfg.joint_limits_deg["wrist_roll"]
+        seam = not lo_r < 0 < hi_r  # 0이 손목 한계 밖이면(영점 보정, 실물) ik_fail도 +180° 방향으로 다시 푼다. 0 둘레 한계(시뮬레이션)는 예전 그대로
+        why = None if appr is not None else (("ik_fail" if seam and plan.status == "ik_fail" else None) if isinstance(plan, MotionResult) else self._self_block(plan))
+        if why:
+            if why != "ik_fail":
+                plan = MotionResult("out_of_bounds", 0.0, ToolPose(0, 0, 0, 0), reason=why)  # 모두 막히면 첫 후보의 이유
             cands = []
             for a in self._pick_yaw_alts(obj, yaw):
                 ta = self._tilt_ok(obj, a)
@@ -618,6 +636,15 @@ class Skills:
                     plan, yaw_alt, yaw, m, tilt_ok = p, (yaw, why), y, mm, tk
                     self.last_pick_tilted = tk
                     break
+        if appr is None and yaw_alt is None and self.gripper.name == "parallel" and not isinstance(plan, MotionResult):
+            # 병렬은 턱이 180° 대칭이라 yaw와 yaw + 180이 같은 파지다: 지금 손목에서 덜 도는 쪽(손목 영점 보정으로 한쪽이 180° 돌아가야 할 때가 있다, 12-04)
+            ya = (yaw + 360.0) % 360.0 - 180.0
+            ma = (math.cos(math.radians(ya)), math.sin(math.radians(ya)))
+            pa = self._plan_pick(obj, ya, ma, tilt_ok)
+            cur = self._q().wrist_roll
+            if not isinstance(pa, MotionResult) and abs(pa.q_hover.wrist_roll - cur) < abs(plan.q_hover.wrist_roll - cur) - 1.0 and self._self_block(pa) is None:
+                self.ctl._emit("pick_yaw_alt", "INFO", "ARM-PICK-YAW-ALT", {"from_yaw_deg": round(yaw, 1), "yaw_deg": round(ya, 1), "tilted": tilt_ok, "reason": "less_wrist_turn"})
+                plan, yaw_alt, yaw, m = pa, (yaw, "less_wrist_turn"), ya, ma
         if isinstance(plan, MotionResult):
             return plan
         v0, t, q_hover, down, closing = plan.v0, plan.t, plan.q_hover, plan.down, plan.closing
@@ -685,9 +712,11 @@ class Skills:
         here = self.kin.fk(self._rolled(self._q(), -d))
         lift = self._carry_lift() if contact else self.cfg.approach_height_mm
         up = self._line_rolled(self._q(), replace(here, z_mm=here.z_mm + lift), d)  # 5. 자세는 그대로 수직으로 상승
-        if up is None and lift > self.cfg.approach_height_mm:  # 더 높이는 못 닿는다: 예전 높이로 올리고 알린다(남은 물체를 칠 수 있다)
-            self.ctl._emit("carry_low", "WARN", "ARM-CARRY-LOW", {"wanted_lift_mm": lift, "lift_mm": self.cfg.approach_height_mm})
-            up = self._line_rolled(self._q(), replace(here, z_mm=here.z_mm + self.cfg.approach_height_mm), d)
+        if up is None and lift > self.cfg.approach_height_mm:  # 더 높이는 못 닿는다: 10mm씩 낮춰 닿는 가장 높은 곳(최저 approach_height_mm)으로 올리고 알린다(물체를 칠 수 있다)
+            for low in (*(h for h in (lift - 10.0 * k for k in range(1, 10)) if h > self.cfg.approach_height_mm), float(self.cfg.approach_height_mm)):
+                if (up := self._line_rolled(self._q(), replace(here, z_mm=here.z_mm + low), d)) is not None:
+                    break
+            self.ctl._emit("carry_low", "WARN", "ARM-CARRY-LOW", {"wanted_lift_mm": lift, "lift_mm": low})
         if up is None:
             self.grip = None  # 집기 실패: 기억을 지운다 (11.3.2)
             self._release("pick_failed")
@@ -743,9 +772,10 @@ class Skills:
         self.last_place_yaw_deg = self.last_place_angle_deg = self.last_place_xy = self.last_place_correction_mm = None
 
     def _carry_lift(self) -> float:
-        """집은 뒤 수직 상승 높이(mm): 쥔 물체 바닥(작업대 위에 있었으니 상승량과 같다)이 남은 물체 가운데 가장 높은 것보다 LIFT_MARGIN_MM 위가 되게. 남은 물체가 없으면 approach_height_mm."""
+        """집은 뒤 수직 상승 높이(mm): 쥔 물체 바닥(작업대 위에 있었으니 상승량과 같다)이 남은 물체·놓은 물체 가운데 가장 높은 것보다 CARRY_MARGIN_MM 위가 되게. 없으면 approach_height_mm."""
         hs = [self.known_height.get((o[0], o[1])) or NEIGHBOUR_H_MM for o in self.known_objects]
-        return max(float(self.cfg.approach_height_mm), max(hs) + LIFT_MARGIN_MM if hs else 0.0)
+        hs += [self.placed_height.get((o[0], o[1])) or NEIGHBOUR_H_MM for o in self.placed]
+        return max(float(self.cfg.approach_height_mm), max(hs) + CARRY_MARGIN_MM if hs else 0.0)
 
     def _gap_mm(self, v: float) -> float:
         """그리퍼 값 v에서의 턱 끝 벌림(mm). 폭 표 gripper_width_mm를 거꾸로 읽는다."""
@@ -860,6 +890,19 @@ class Skills:
         p = self._closing_path(self._q(), c, yaw, tau > 0, v0, v1, g0, gap1, z, duration_s=T, tilt_scale=scale)
         return None if p is None else [p]
 
+    def _tips_hit(self, tips) -> tuple[float, float] | None:
+        """두 턱 끝이 놓은 물체·알려진 물체에 닿으면 그 (x, y). 놓은 물체의 크기·각도를 알면 사각형으로 본다(긴 변이 원 반지름 = 폭/2에 안 보인다, 결정 0090), 아니면 원."""
+        placed = {(o[0], o[1]) for o in self.placed}
+        for cx, cy, r in [*self.placed, *self.known_objects]:
+            w, l = self.placed_size.get((cx, cy), (0.0, 0.0)) if (cx, cy) in placed else (0.0, 0.0)
+            ang = self.placed_angle.get((cx, cy))
+            if w > 0 and l > 0 and ang is not None:
+                if any(_rect_gap(t, (cx, cy, w, l, ang)) < JAW_HALF_MM for t in tips):
+                    return cx, cy
+            elif any(math.hypot(float(t[0]) - cx, float(t[1]) - cy) < r + JAW_HALF_MM for t in tips):
+                return cx, cy
+        return None
+
     def _scan_opening(self, trajs, route: str, env):
         """경로의 모든 단계를 본다: 안전 검사(check_goal), 알려진 물체와 두 턱 끝, released_then_tilted는 B 구간의 쥔 물체 상자와 두 턱 선분.
         (이유 | None, 기록용 값 dict)."""
@@ -872,10 +915,9 @@ class Skills:
             if prev is not None:
                 if why := self.ctl.safety.check_goal(st, prev):
                     return why, {}
-                f, m = self.kin.jaw_tips_at(st)
-                for cx, cy, r in [*self.placed, *self.known_objects]:
-                    if any(math.hypot(float(t[0]) - cx, float(t[1]) - cy) < r + JAW_HALF_MM for t in (f, m)):
-                        return f"object@({cx:.0f},{cy:.0f})", {}
+                tips = self.kin.jaw_tips_at(st)
+                if hit := self._tips_hit(tips):
+                    return f"object@({hit[0]:.0f},{hit[1]:.0f})", {}
                 if in_b and self._box_gap(st, p, env) < BOX_GAP_MM:
                     return "tilt_hits_object", {}
             if in_b or route != "released_then_tilted":
@@ -1085,6 +1127,9 @@ class Skills:
         need = self._hover_need(target)
         self.hover_need_mm = need
         heights = self._heights() if need <= 0 else [float(h) for h in range(int(max(self.cfg.approach_height_mm, need)), int(need) - 1, -5)] or [float(need)]
+        if target is not None:  # 운반해 오는 호버: 쥔 물체 바닥이 가장 높은 물체 위 CARRY_MARGIN_MM가 되는 높이부터 10mm씩, 안 풀리면 예전 높이들
+            want = self._carry_lift() - self.cfg.place_drop_mm
+            heights = [want - 10.0 * k for k in range(10) if want - 10.0 * k > heights[0]] + heights
         for h in heights:
             hp = replace(release, z_mm=release.z_mm + h)
             q_hover = self._ik(hp) if droll is None else (sol[0] if (sol := self._tilt_solve(hp, d=droll)) else None)
@@ -1195,14 +1240,14 @@ class Skills:
                 return self._low_lift(lifted, need)
         return self._run([self._joint_move(goal)])
 
-    def place_at(self, x_mm: float, y_mm: float) -> MotionResult:
-        """작업대 점(x_mm, y_mm)에 놓는다. 배출 구역(place)도 이것을 거친다. 집기 기억(self.grip)은 벌림을 시작할 때 지운다: 그 전에 실패하면(하강 중 정지 등) 다시 놓을 때 쓴다."""
+    def place_at(self, x_mm: float, y_mm: float, yaw: float | None = None) -> MotionResult:
+        """작업대 점(x_mm, y_mm)에 놓는다. yaw를 주면 그 손(턱 축) 방향으로 놓는다(기울여 쥔 병렬은 놓는 점 방위라 무시). 배출 구역(place)도 이것을 거친다. 집기 기억(self.grip)은 벌림을 시작할 때 지운다: 그 전에 실패하면(하강 중 정지 등) 다시 놓을 때 쓴다."""
         try:
-            return self._place_at(x_mm, y_mm)
+            return self._place_at(x_mm, y_mm, yaw)
         finally:
             self._place_ctx = None
 
-    def _place_at(self, x_mm: float, y_mm: float) -> MotionResult:
+    def _place_at(self, x_mm: float, y_mm: float, want_yaw: float | None = None) -> MotionResult:
         self.last_place_yaw_deg = self.last_place_angle_deg = self.last_place_xy = None  # 놓기가 값을 쓰기 전에 실패해도 지난 놓기의 각도가 이번 기록에 남지 않게
         same = [o for o in self.placed if math.hypot(o[0] - x_mm, o[1] - y_mm) <= SAME_SPOT_MM]
         if same:  # 같은 자리에 이미 놓은 물체가 있다(배출 구역은 점 하나): 피할 수 없어 위에 놓게 된다. 설계 결정 전까지 막지 않고 경고만 남긴다 (REQ-056 후속, [기획 요청])
@@ -1221,7 +1266,7 @@ class Skills:
         if grip is None:
             legacy = "no_grip_memory"
         else:  # 새 방식(11.3.3): 집을 때와 같은 기울기로, 낮은 턱 끝을 t_g + place_drop_mm에 내린다
-            yaw = self._place_yaw(x_mm, y_mm)
+            yaw = self._place_yaw(x_mm, y_mm) if want_yaw is None else want_yaw
             place_yaw = yaw
             allowed = self.gripper.tilt_allowed(x_mm, y_mm, yaw)
             tilted = bool(grip["tilted"]) and allowed
@@ -1236,13 +1281,20 @@ class Skills:
             else:
                 release = self._hand_pose(x_mm, y_mm, yaw, v, tilted, self.cfg.table_z_mm + tip_h)
                 plan = self._descent(release, self._gap_mm(v) / 2.0, (x_mm, y_mm))
+                if plan is not None and self.gripper.name == "parallel":  # 병렬은 yaw와 yaw + 180이 같은 놓기다: 지금 손목에서 덜 도는 쪽(12-04)
+                    ya = (yaw + 360.0) % 360.0 - 180.0
+                    rel2 = self._hand_pose(x_mm, y_mm, ya, v, tilted, self.cfg.table_z_mm + tip_h)
+                    plan2 = self._descent(rel2, self._gap_mm(v) / 2.0, (x_mm, y_mm))
+                    cur = self._q().wrist_roll
+                    if plan2 is not None and abs(plan2[0].wrist_roll - cur) < abs(plan[0].wrist_roll - cur) - 1.0:
+                        plan, release, yaw, place_yaw = plan2, rel2, ya, ya
                 legacy = None if plan else "ik_failed_new_pose"
         if legacy:  # 옛 방식: yaw 0, 기울기 0, 손 기준점 높이 = table_z + place_height_mm. 한쪽만 열리는 그리퍼라 놓는 순간의 두 턱 끝 중간점이 점에 오도록 손 xy를 보정한다 (결정 0033)
-            place_yaw = 0.0
+            place_yaw = want_yaw or 0.0
             tilted_grip = bool(grip and grip["tilted"])  # 기울여 쥔 물체가 옛 방식(수직 손, 손 높이 place_height_mm)으로 놓이면 기운 채·높이에서 놓일 수 있다: 경고로 남긴다
             self.ctl._emit("place_legacy", "WARN" if tilted_grip else "INFO", "ARM-PLACE-LEGACY", {"reason": legacy, "grip_tilted": tilted_grip})
-            hand = self._hand_pose(x_mm, y_mm, 0.0, v, False, 0.0)
-            release = ToolPose(hand.x_mm, hand.y_mm, self.cfg.table_z_mm + self.cfg.place_height_mm, 0.0)
+            hand = self._hand_pose(x_mm, y_mm, place_yaw, v, False, 0.0)
+            release = ToolPose(hand.x_mm, hand.y_mm, self.cfg.table_z_mm + self.cfg.place_height_mm, place_yaw)
             plan = self._descent(release, self._gap_mm(v) / 2.0, (x_mm, y_mm))
             if plan is None and self.hover_need_mm > MIN_CLEARANCE_MM and not self.descent_blocked_by:  # 이웃 물체 위로 10mm를 지키는 hover가 없다
                 self.ctl._emit("place_low_hover", "ERROR", "ARM-PLACE-LOW-HOVER", {"x_mm": x_mm, "y_mm": y_mm, "needed_hover_mm": self.hover_need_mm})
@@ -1260,6 +1312,8 @@ class Skills:
                            "need_lift": (grip["obj_h"] + LIFT_MARGIN_MM) if grip and grip["obj_h"] > 0 else ((grip["tip_h"] if grip else self.cfg.grasp_height_mm) + LIFT_UNKNOWN_EXTRA_MM),  # 놓은 뒤 상승의 최소: 물체 높이 + 10mm, 모르면 t_g + 30mm (11.3.3)
                            "approach": ap, "droll": droll}  # 기울여 쥔 병렬: 상승은 같은 β·φ의 수직 직선만 (6.6.1)
         q_hover, down, self._place_ctx["hover_mm"] = plan
+        if (want := self._carry_lift() - self.cfg.place_drop_mm) > self._place_ctx["hover_mm"] + 1e-9 and self._carry_lift() > self.cfg.approach_height_mm:
+            self.ctl._emit("carry_low", "WARN", "ARM-CARRY-LOW", {"wanted_hover_mm": want, "hover_mm": self._place_ctx["hover_mm"]})
         r = self._run([self._joint_move(q_hover), down])
         if r.status != "ok":
             return r
@@ -1290,7 +1344,7 @@ class Skills:
                 r = self._leave(held_gap, self._place_ctx)
                 return r if drop is None or r.status != "ok" else MotionResult("stopped", 0.0, ToolPose(0, 0, 0, 0), reason=DROPPED_REASON)  # 방금 놓은 물체는 떠난 뒤에 placed에 넣는다: 떠나는 길(턱 중점이 놓는 점 12mm 안)이 그 물체에 걸리지 않게 (11-12 리뷰, _can_leave는 놓기 전이라 이미 그랬다)
             finally:
-                if drop is None and held_gap < self._gap_mm(min(self.cfg.gripper_open, self.cfg.joint_limits_deg["gripper"][1])) - 1.0:  # 그리퍼가 이미 열린 값(gripper_open)까지 열려 있었으면 쥔 물체가 없었다(드라이런·집기 실패): 놓은 물체로 세지 않는다
+                if drop is None and (grip is not None or held_gap < self._gap_mm(min(self.cfg.gripper_open, self.cfg.joint_limits_deg["gripper"][1])) - 1.0):  # 집기 기억 없이 그리퍼가 이미 열린 값(gripper_open)까지 열려 있었으면 쥔 물체가 없었다(드라이런·집기 실패): 놓은 물체로 세지 않는다. 기억이 있으면 넓은 물체(병렬 gripper_open 틈 약 50mm = 시연 B)도 센다
                     self.placed.append((x_mm, y_mm, held_gap / 2.0))  # 다음 놓기의 벌림이 이 물체를 피하도록 알려진 물체로 둔다
                     self.placed_height[(x_mm, y_mm)] = float(self._place_ctx.get("obj_h") or NEIGHBOUR_H_MM)
                     self.placed_size[(x_mm, y_mm)] = (float(self._place_ctx.get("obj_w") or 0.0), float(self._place_ctx.get("obj_l") or 0.0))

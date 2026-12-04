@@ -42,6 +42,17 @@ def test_radar_single_object_nine_spots(tmp_path):
     assert sorted(errs)[len(errs) // 2] < 40  # 중앙값은 가상 센서 비교(20~25mm)와 비슷한 크기
 
 
+def test_check_size_uses_size_beam_half_deg(tmp_path):
+    """check.size_beam_half_deg가 있으면 크기 보정이 그 반각을 쓴다(작을수록 덜 빼서 폭·길이가 커진다). 가상 센서의 빔(7.5°)은 그대로."""
+    w = {}
+    for key, kw in (("base", {}), ("narrow", {"size_beam_half_deg": 3.0})):
+        cfg, clk, esp, arm = build([Box(300, 190, 0)], seed=1, **kw)
+        src = make_source(cfg, clk, esp, arm, tmp_path)
+        obj, _, _ = do_check(src, arm, src.scan().objects[0])
+        w[key] = obj.width_mm
+    assert w["narrow"] > w["base"] + 10, w
+
+
 @pytest.mark.parametrize("ang", [0, 45, 90, 135])
 def test_check_position_and_angle(tmp_path, ang):
     cfg, clk, esp, arm = build([Box(300, 190, ang)], seed=ang)
@@ -673,6 +684,24 @@ def test_make_ultrasonic_source_reads_reach_from_arm_gripper(gripper, lo, hi, tm
     src = make_ultrasonic_source(arm, sim=True, boxes=[])
     assert (src.cfg.check.tool_reach_mm.min, src.cfg.check.tool_reach_mm.max) == (lo, hi)
     arm.disconnect()
+
+
+def test_real_source_flips_arm_sensor_offset_y_but_sim_keeps_it(monkeypatch):
+    """결정 0086 뒤 실물 센서는 도구 프레임 반대쪽이다(2026-12-04): 실물 소스만 arm_sensor_offset_real_mm로 y를 덮는다."""
+    import types
+
+    import so101_studio.service.ultrasonic as us
+    from so101_studio.perception.ultrasonic.model import load_config
+
+    monkeypatch.setattr(us, "open_transport", lambda *a, **k: None)
+    monkeypatch.setattr(us, "Link", lambda *a, **k: types.SimpleNamespace(clock=None))
+    real = us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.arm_sensor_offset_mm
+    assert (real.x, real.y, real.z) == (0.0, -66.5, 92.0)
+    assert us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.check.size_beam_half_deg == 2.0
+    assert "size_beam_half_deg" not in load_config().check  # 시뮬레이션은 beam_half_deg를 그대로
+    assert us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.check.line_mm == 140
+    assert load_config().check.line_mm == 180
+    assert load_config().arm_sensor_offset_mm.y == 66.5  # 시뮬레이션·벤치마크가 읽는 값
 
 
 def test_clip_pieces_drop_collinear_points():

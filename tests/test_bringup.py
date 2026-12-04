@@ -10,6 +10,7 @@ from so101_studio.bringup import find_port
 from so101_studio.core import ports as ports_mod
 from so101_studio.core.config import (
     ArmSelectionError,
+    for_hardware,
     load_robot,
     load_robot_ex,
     resolve_arm,
@@ -51,8 +52,8 @@ def test_template_is_not_an_arm_and_unknown_keys_are_still_rejected(tmp_path):
 def test_real_config_loads_the_same_values_as_before_the_split():
     cfg, info = load_robot_ex("config/robot.yaml")
     assert info["arm"] == "so101_follower_01" and cfg.arm_name == "so101_follower_01"
-    assert cfg.calibration_id == "so101_follower_01_parallel" and cfg.joint_offsets_deg == {"wrist_roll": -91.6}  # 2026-11-28 재영점(#625)
-    assert cfg.joint_limits_deg["elbow_flex"] == [-97.7, 95] and cfg.table_z_mm == -22.9
+    assert cfg.calibration_id == "so101_follower_01_parallel" and cfg.joint_offsets_deg == {} and for_hardware(cfg).joint_offsets_deg == {"wrist_roll": -180}  # 손목 영점 보정(12-03)은 실물에만(hardware 절)
+    assert cfg.joint_limits_deg["elbow_flex"] == [-97.7, 95] and cfg.table_z_mm == -17.3
     assert cfg.gripper == "parallel" and info["gripper_from"] == "robot.yaml" and cfg.gripper_width_mm[0] == [0, 0] and cfg.gripper_width_mm[-1] == [100, 84] and len(cfg.gripper_width_mm) == 7  # 기본 병렬(REQ-098): 팔 파일의 단동식 폭 표는 그리퍼 파일(2026-11-28 실측 7점)이 덮는다
     assert len(load_robot("config/robot.yaml", gripper="single_jaw").gripper_width_mm) == 8  # 단동식이면 팔 파일 폭 표 그대로
     assert cfg.port == "" and cfg.board_serial  # COM 번호는 PC별 값이라 robot.yaml에 없다

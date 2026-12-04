@@ -17,6 +17,9 @@ class FakeBusTransport:
             m[ADDR_PRESENT : ADDR_PRESENT + 2] = (2048).to_bytes(2, "little")
         self.open, self.last, self.out, self.sent = False, 0.0, [], []  # sent: 서보에 실제로 나간 패킷(시험용)
         self.dead = False
+        self.reply_delay_s = 0.0  # 응답이 이만큼 늦게 나온다(중계 지연 시험)
+        self.drop_replies = 0  # 앞으로 이 수만큼의 bx 응답을 버린다(응답 유실 시험)
+        self._late: list[tuple[float, str]] = []
 
     def push_line(self, line: str) -> None:
         self.out.append(line)
@@ -74,7 +77,13 @@ class FakeBusTransport:
             else:
                 self.last = self.now()
                 if expected_reply(p):
-                    self.out.append(json.dumps({"t": "bx", "q": q, "rx": self._serve(p).hex()}))
+                    line = json.dumps({"t": "bx", "q": q, "rx": self._serve(p).hex()}, separators=(",", ":"))
+                    if self.drop_replies > 0:
+                        self.drop_replies -= 1
+                    elif self.reply_delay_s:
+                        self._late.append((self.now() + self.reply_delay_s, line))
+                    else:
+                        self.out.append(line)
                 else:
                     self._serve(p)
         else:
@@ -84,7 +93,9 @@ class FakeBusTransport:
         if self.dead:
             raise OSError("가짜 ESP32 USB 빠짐")
         self._tick()
-        out, self.out = self.out, []
+        due = [ln for t, ln in self._late if t <= self.now()]
+        self._late = [(t, ln) for t, ln in self._late if t > self.now()]
+        out, self.out = self.out + due, []
         return out
 
     def close(self) -> None:

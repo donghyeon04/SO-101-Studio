@@ -1,0 +1,9 @@
+# 시연 물체 목록과 고정 놓기 자리 (결정 0090, arm-software-spec 11.3.6). 자리는 초안: 사용자가 판에 표시해 확인한다.
+# slot.yaw_deg는 놓을 때 손의 턱 축 방향(작업대 x축 기준). 쥔 물체의 긴 축은 턱 축과 수직이라 A는 긴 축 x, C는 긴 축 y로 놓인다. B는 정사각형.
+demo_objects: on          # off면 11.3.6을 쓰지 않는다
+match: {chord_tol_mm: 12, ambiguous_mm: 3, angle_step_deg: 5}
+pick_x_max_mm: 245         # 집을 물체 자리(11.3.6): 작업대 x가 이보다 큰 레이더 후보는 고르지 않는다(놓는 구역 쪽)
+objects:
+  - {id: A, width_mm: 30, length_mm: 100,height_mm: 40, slot: {x_mm: 360, y_mm: 80,  yaw_deg: 90}}
+  - {id: B, width_mm: 50, length_mm: 50, height_mm: 40, slot: {x_mm: 305, y_mm: 145, yaw_deg: 0}}
+  - {id: C, width_mm: 40, length_mm: 80, height_mm: 40, slot: {x_mm: 375, y_mm: 160, yaw_deg: 0}}

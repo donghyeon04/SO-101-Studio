@@ -82,12 +82,12 @@ def test_drop_slot_next_to_a_remaining_object_is_tried_last():
 
 def test_carry_lift_clears_the_tallest_remaining_object():
     from so101_studio.arm.skills import Skills
-    fake = SimpleNamespace(cfg=SimpleNamespace(approach_height_mm=40.0), known_objects=[], known_height={})
+    fake = SimpleNamespace(cfg=SimpleNamespace(approach_height_mm=40.0), known_objects=[], known_height={}, placed=[], placed_height={})
     assert Skills._carry_lift(fake) == 40.0  # 남은 물체가 없으면 예전 높이
     fake.known_objects, fake.known_height = [(400, 250, 50.0), (300, 190, 50.0)], {(400, 250): 40.0, (300, 190): 55.0}
-    assert Skills._carry_lift(fake) == 65.0  # 가장 높은 55 + 여유 10
+    assert Skills._carry_lift(fake) == 80.0  # 가장 높은 55 + 운반 여유 25
     fake.known_height = {}  # 높이를 모르면 40으로 보고
-    assert Skills._carry_lift(fake) == 50.0
+    assert Skills._carry_lift(fake) == 65.0
 
 
 def test_rects_overlap_uses_rotation_and_margin():

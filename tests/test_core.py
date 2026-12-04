@@ -39,7 +39,7 @@ def test_load_configs():
     assert len(robot.poses["home"]) == 6
     ws = load_workspace("config/workspace.yaml")
     assert ws.base.x_mm == 212.7 and ws.base.y_mm == 21.7 and ws.table_mm == {"x": 425, "y": 375}  # 결정 0077
-    assert ws.drop_zones["right"]["type"] == "bin" and ws.zone_slots("right") is None
+    assert "type" not in ws.drop_zones["right"] and ws.zone_slots("right")  # 2026-12-04: 배출 구역은 평평한 사각형(통 아님)
 
 
 def test_unknown_key_is_rejected(tmp_path):

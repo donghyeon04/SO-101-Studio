@@ -1,5 +1,6 @@
 """팔 Feetech 버스를 ESP32가 UART로 중계한다 (결정 0082, ultrasonic-spec.md 7절 `bus`·`bx`).
 EspHub: ESP32 USB 포트 하나를 팔과 초음파가 공유한다(줄을 갈라 준다). EspPortHandler: lerobot 버스의 scservo_sdk PortHandler 대신 쓴다."""
+import functools
 import json
 import threading
 import time
@@ -10,6 +11,8 @@ from scservo_sdk import PortHandler
 PREFIX = "esp32:"
 FAKE = "fake"
 HB_S = 0.2  # 하트비트 주기. ESP32는 1.0초 넘게 없으면 그 자리에 세우고 닫는다
+RELAY_SLACK_MS = 70.0  # 직결 기준 패킷 대기(약 50ms)에 더하는 중계 왕복 여유(PC → USB → ESP32 → 서보 → USB). 실측 전 시작값: 12-03 실물에서 읽기가 1분에 한두 번 50ms를 넘었다. 분포는 hub.stats()·ARM-RELAY-STATS 기록으로 잰다
+READ_RETRIES = 1  # 읽기(되풀이해도 안전)를 한 번 더 시도한다. 쓰기는 안 한다. 실패가 이어지면 comm_lost 0.5초 기준은 그대로다
 
 
 class BridgeError(RuntimeError):
@@ -56,10 +59,16 @@ class EspHub:
         self._q = 0
         self._open = False
         self._hb: threading.Thread | None = None
+        self._rtt: deque[float] = deque(maxlen=2000)  # 응답이 온 bx 왕복(ms)
+        self.lost = 0  # 응답이 끝내 안 온 bx 수(다음 bx를 보낼 때 센다)
 
     def pump(self) -> None:
         with self._lock:
             for line in self.tx.readlines():
+                # 펌웨어는 bus·bx 줄을 {"t":"bus"…}·{"t":"bx"…}로 시작해 보낸다(esp32_scanner.ino busErr·handleBus). 그 앞 형식이 바뀌면 여기와 test_firmware_bus_lines_take_the_fast_path_split를 같이 고친다
+                if not line[:12].replace(" ", "").startswith('{"t":"b'):  # 센서 측정 줄(a·r·done)은 JSON을 풀지 않고 바로 초음파 쪽으로(CHECK 중 줄이 쏟아져도 서보 읽기가 안 늦게)
+                    self._lines.append(line)
+                    continue
                 try:
                     m = json.loads(line)
                 except json.JSONDecodeError:
@@ -136,6 +145,15 @@ class EspHub:
             self.send(cmd="bx", q=self._q, tx=packet.hex())
             return self._q
 
+    def stats(self) -> dict:
+        """bx 왕복 분포(ms)와 응답 없던 수: {n, mean, p50, p99, max, lost}. 중계 패킷 대기 시간을 정하는 근거."""
+        with self._lock:  # 다른 스레드가 덧붙이는 중에 정렬하면 RuntimeError라 복사부터
+            r, lost = sorted(self._rtt), self.lost
+        if not r:
+            return {"n": 0, "mean": None, "p50": None, "p99": None, "max": None, "lost": lost}
+        pick = lambda f: round(r[min(len(r) - 1, int(f * len(r)))], 1)
+        return {"n": len(r), "mean": round(sum(r) / len(r), 1), "p50": pick(0.5), "p99": pick(0.99), "max": round(r[-1], 1), "lost": lost}
+
     def bx_replies(self, q: int) -> bytes:
         """지금까지 온 q번 응답 바이트(없으면 빈 값). 거부·닫힘이면 BridgeError."""
         out = b""
@@ -198,6 +216,11 @@ class EspPortHandler(PortHandler):
         self.hub: EspHub | None = None
         self._rx = bytearray()
         self._q = 0
+        self._t0: float | None = None  # 응답을 기다리는 bx를 보낸 시각(응답이 처음 오면 왕복을 기록한다)
+
+    def setPacketTimeout(self, packet_length):
+        self.packet_start_time = self.getCurrentTime()
+        self.packet_timeout = self.tx_time_per_byte * (packet_length + 3.0) + 50 + RELAY_SLACK_MS
 
     def openPort(self):
         self.hub = acquire(self.port_name)
@@ -230,7 +253,11 @@ class EspPortHandler(PortHandler):
         self._rx.clear()
 
     def _fill(self) -> None:
-        self._rx += self.hub.bx_replies(self._q)
+        got = self.hub.bx_replies(self._q)
+        if got and self._t0 is not None:
+            self.hub._rtt.append((time.monotonic() - self._t0) * 1000)
+            self._t0 = None
+        self._rx += got
 
     def getBytesAvailable(self):
         self._fill()
@@ -246,17 +273,23 @@ class EspPortHandler(PortHandler):
 
     def writePort(self, packet):
         self._rx.clear()
+        if self._t0 is not None:  # 앞 요청의 응답이 끝내 안 왔다
+            self.hub.lost += 1
         self._q = self.hub.bx(bytes(packet))
+        self._t0 = time.monotonic() if expected_reply(bytes(packet)) else None
         return len(packet)
 
 
 def attach(bus, port: str) -> None:
     """lerobot FeetechMotorsBus의 포트 핸들러(와 동기 읽기·쓰기가 쥔 참조)를 ESP32 중계로 바꾼다. bus.connect() 전에 부른다."""
-    from lerobot.motors.feetech.feetech import patch_setPacketTimeout
-
     h = EspPortHandler(port)
-    h.setPacketTimeout = patch_setPacketTimeout.__get__(h, EspPortHandler)
     bus.port_handler = bus.sync_reader.port = bus.sync_writer.port = h
+    for name in ("read", "sync_read"):  # 읽기는 한 번 더 시도한다(호출이 num_retry를 따로 주면 그대로)
+        bus.__dict__[name] = functools.partial(_with_retry, getattr(bus, name))
+
+
+def _with_retry(read, *a, num_retry=READ_RETRIES, **k):
+    return read(*a, num_retry=num_retry, **k)
 
 
 class EspSerial:

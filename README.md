@@ -6,7 +6,7 @@
 
 *Pick-and-place for the SO-101 arm using two low-cost ultrasonic sensors instead of a camera — web GUI, kinematic and MuJoCo physics simulators, ACT imitation learning. Windows, Python 3.12. Docs in Korean.*
 
-![status](https://img.shields.io/badge/status-v0.3%20(시뮬레이션%20검증)-orange)
+![status](https://img.shields.io/badge/status-v0.4%20(시뮬레이션%20검증)-orange)
 ![python](https://img.shields.io/badge/python-3.12-blue)
 ![platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT-green)
@@ -15,7 +15,7 @@
 
 </div>
 
-> **지금 상태 (2026-12-03, v0.3)**: 시뮬레이션에서는 인식부터 집어 옮기기까지 처음부터 끝까지 돈다. 실물 팔로는 집기·놓기 왕복까지 확인했다. 실물 초음파 레이더는 조립했고, ESP32 페이지에서 센서 시험·빈 작업대 기준값 재기를 GUI로 할 수 있다. 실측·보정은 다음 차례다. 아래 숫자는 모두 시뮬레이션 값이다.
+> **지금 상태 (2026-12-04, v0.4)**: 시뮬레이션에서는 인식부터 집어 옮기기까지 처음부터 끝까지 돈다. 실물에서는 초음파로 물체를 찾아 시연 물체 목록(`config/demo_objects.yaml`)과 맞춰 보고 정해진 자리에 옮기기 시작했다(물체 하나씩 성공). 물체 크기 측정 보정은 진행 중이다. 아래 숫자는 모두 시뮬레이션 값이다.
 
 ## 목차
 1. [무엇을 하는 프로그램인가](#1-무엇을-하는-프로그램인가)

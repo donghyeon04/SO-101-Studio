@@ -465,3 +465,26 @@ def test_estop_reports_when_the_servo_write_failed(backend, monkeypatch):
     monkeypatch.setattr(backend.arm, "estop", lambda: "SerialException('port gone')")
     reason = backend.estop()
     assert reason and "port gone" in reason and "전원 스위치" in reason
+
+
+def test_real_connect_failure_closes_the_sim_arm_it_opened_first(monkeypatch):
+    """실제 팔은 마지막에 연다(ESP32 침묵 감시). 실제 팔 연결이 실패하면 먼저 연 시뮬레이션 팔도 닫고 RuntimeError(app이 시뮬레이션으로 새로 띄운다)."""
+    from so101_studio.service.arm_service import ArmService
+
+    class NoPort(SimDriver):
+        def connect(self, port=None, calibration_id=None):
+            raise OSError("포트 없음")
+
+    opened = []
+    orig = ArmService.connect
+
+    def spy(self, *a, **k):
+        r = orig(self, *a, **k)
+        opened.append(self)
+        return r
+
+    monkeypatch.setattr(ArmService, "connect", spy)
+    with pytest.raises(RuntimeError, match="포트 없음"):
+        Backend(log_root=None, viser_port=0, real_driver=NoPort(load_robot().poses.get("home")))
+    sim = opened[0]
+    assert opened[1] is not sim and not sim._connected  # 순서: 시뮬레이션 → 실제, 실패 뒤 시뮬레이션은 닫힘

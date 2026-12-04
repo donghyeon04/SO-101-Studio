@@ -299,6 +299,99 @@ def baseline_panel(backend, controls, cfg):
     return refresh
 
 
+def place_text(item: dict) -> str:
+    """놓을 자리 한 줄: 회·자리·좌표·방향·크기."""
+    t = item["truth"]
+    ang = "방향 상관없음" if t["angle_deg"] is None else f'긴 축 {t["angle_deg"]:g}°'
+    return (f'{item["n"]}회: {item["spot"]} ({t["x_mm"]:g}, {t["y_mm"]:g})에 '
+            f'{t["width_mm"]:g}x{t["length_mm"]:g}x{t["height_mm"]:g} 물체, {ang}. 손을 뺀 뒤 [놓았음]')
+
+
+def check_panel(backend, controls):
+    """[팔 센서 보정] 탭(gui-spec 12.13 PR3): A0(S1 막대 5회 → 고칠 값 → [이 값 저장])·A1(3자리×4방향 12회, 회마다 [놓았음]/[그만])."""
+    last: dict = {"res": None, "lines": 0}
+    ui.label("작업 공간에서 인식을 초음파(가상·실물)로 고른 뒤 씁니다. 회마다 물체를 놓고 [놓았음]을 누르면 팔이 센서로 확인합니다(속도 30% 이하). "
+             "확인 동작 중에는 상단 [정지]·E-STOP을 씁니다.").classes("page-body")
+    note = ui.label("").classes("page-body text-warning").mark("chk-note")
+
+    with ui.dialog() as confirm, ui.card().classes("gap-2").mark("chk-confirm"):
+        confirm_text = ui.label("").classes("page-body")
+        ui.label("팔이 움직입니다. 전원 스위치 옆에 계세요.").classes("page-body text-negative")
+        with ui.row().classes("gap-2 justify-end w-full"):
+            ui.button("취소", on_click=confirm.close).props("flat no-caps")
+            ui.button("시작", on_click=lambda: confirm.submit(True)).props("no-caps").mark("chk-confirm-go")
+
+    async def start(sub: str) -> None:
+        confirm_text.text = ("A0: S1 (189, 169)에 막대 하나를 세우고 같은 자리를 5번 연속 확인합니다." if sub == "a0"
+                             else "A1: 3자리 × 4방향 12회. 회마다 놓을 자리를 보여 줍니다.")
+        if not await confirm:
+            return
+        last["res"] = None
+        result.text = "도는 중…"
+        kw = {} if sub == "a0" else {"seed": int(seed.value or 0), "offset": float(offset.value or 30), "reps": int(reps.value or 1)}
+        res = await run.io_bound(backend.run_check, sub, (a0_obj if sub == "a0" else a1_obj).value or None, **kw)
+        if isinstance(res, str):
+            result.text = ""
+            ui.notify(res, type="warning")
+            return
+        last["res"] = res
+        result.text = f'{res["summary"]}\n기록: {res["dir"]}'
+
+    async def save() -> None:
+        why = backend.save_a0()
+        if why:
+            ui.notify(why, type="warning")
+            return
+        over = backend.a0_local_override()
+        ui.notify("arm_sensor_offset_mm을 저장했습니다" + (" (ultrasonic.local.yaml의 같은 키가 이 값을 덮습니다)" if over else ""),
+                  type="warning" if over else "positive")
+
+    with ui.row().classes("w-full items-start gap-4"):
+        with ui.card().classes("gap-1"):
+            ui.label("A0 센서 오프셋 (8.7)").classes("card-title")
+            a0_obj = ui.input("막대 폭x길이x높이", value="10x10x40").props("outlined dense").classes("w-44").mark("chk-a0-obj")
+            a0_button = controls.add(ui.button("A0 시작", on_click=controls.guard(lambda: start("a0"))).props("no-caps").mark("chk-a0"))
+            save_button = controls.add(ui.button("이 값 저장", on_click=controls.guard(save)).props("outline no-caps").mark("chk-a0-save"))
+            ui.label("고칠 값이 나오면 [이 값 저장]으로 config/ultrasonic.yaml 한 줄을 바꿉니다").classes("stat-label")
+        with ui.card().classes("gap-1"):
+            ui.label("A1 정답 기록 (8.6)").classes("card-title")
+            a1_obj = ui.input("물체 폭x길이x높이", value="40x80x40").props("outlined dense").classes("w-44").mark("chk-a1-obj")
+            with ui.row().classes("gap-2"):
+                offset = ui.number("후보 오프셋 mm", value=30, min=0, max=60).props("outlined dense").classes("w-28")
+                seed = ui.number("seed", value=0, min=0, precision=0).props("outlined dense").classes("w-20")
+                reps = ui.number("묶음", value=1, min=1, max=5, precision=0).props("outlined dense").classes("w-20")
+            a1_button = controls.add(ui.button("A1 시작", on_click=controls.guard(lambda: start("a1"))).props("no-caps").mark("chk-a1"))
+        with ui.card().classes("flex-1 gap-1"):
+            ui.label("진행").classes("card-title")
+            waiting = ui.label("").classes("page-body text-primary").mark("chk-place")
+            with ui.row().classes("gap-2"):
+                placed_button = controls.add(ui.button("놓았음", on_click=controls.guard(lambda: backend.check_answer(True))).props("no-caps").mark("chk-placed"))
+                quit_button = controls.add(ui.button("그만", on_click=controls.guard(lambda: backend.check_answer(False))).props("outline no-caps").mark("chk-quit"))
+            result = ui.label("").classes("page-body whitespace-pre-line").mark("chk-result")
+            progress = ui.column().classes("gap-0").mark("chk-lines")
+
+    def refresh() -> None:
+        us = backend.perception_source is not backend.source
+        job = backend._device_job
+        note.text = (f"{job} 중입니다" if job else "" if us else "지금 인식은 수동입니다. 작업 공간에서 초음파(가상·실물)로 바꾸세요")
+        ok = controls.allowed and us and not job
+        a0_button.enabled = a1_button.enabled = ok
+        res = last["res"]
+        save_button.enabled = ok and bool(res and res["a0"] and res["a0"]["state"] == "fix")
+        w = backend._check_wait
+        waiting.text = place_text(w["item"]) if w else ""
+        placed_button.enabled = quit_button.enabled = controls.allowed and w is not None
+        lines = backend.check_lines
+        if len(lines) != last["lines"]:
+            last["lines"] = len(lines)
+            progress.clear()
+            with progress:
+                for line in lines[-12:]:
+                    ui.label(line).classes("log-line")
+
+    return refresh
+
+
 def build(backend, client_id: str, actions) -> None:
     board = board_of(backend)
     cfg = load_config()
@@ -316,12 +409,13 @@ def build(backend, client_id: str, actions) -> None:
         connect_button = controls.add(ui.button("연결", on_click=controls.guard(connect)).props("no-caps").mark("esp-connect"))
         disconnect_button = controls.add(ui.button("끊기", on_click=controls.guard(disconnect)).props("outline no-caps").mark("esp-disconnect"))
 
-    ui.label("연결은 hello·서보 구동(driver)·시계 맞추기(sync)만 보냅니다. [시험] 탭의 단추는 레이더 서보를 움직입니다(팔은 움직이지 않습니다). "
+    ui.label("연결은 hello·서보 구동(driver)·시계 맞추기(sync)만 보냅니다. [시험] 탭은 레이더 서보만, [레이더 기준값]·[팔 센서 보정] 탭은 팔도 움직입니다. "
              "작업 실행이 ESP32를 쓰기 전에는 [끊기]를 누르세요.").classes("page-body")
     with ui.tabs().classes("w-full").props("dense no-caps align=left") as tabs:
         status_tab = ui.tab("상태").mark("esp-tab-status")
         test_tab = ui.tab("시험").mark("esp-tab-test")
         base_tab = ui.tab("레이더 기준값").mark("esp-tab-baseline")
+        check_tab = ui.tab("팔 센서 보정").mark("esp-tab-check")
     panels = ui.tab_panels(tabs, value=status_tab).classes("w-full")
     with panels, ui.tab_panel(test_tab).classes("p-0 gap-2"):
         s = cfg.radar.sweep
@@ -352,6 +446,8 @@ def build(backend, client_id: str, actions) -> None:
         sweep_chart = ui.echart(chart_options(cfg, sweep_series([]))).classes("w-full h-64").mark("esp-sweep-chart")
     with panels, ui.tab_panel(base_tab).classes("p-0 gap-2"):
         refresh_baseline = baseline_panel(backend, controls, cfg)
+    with panels, ui.tab_panel(check_tab).classes("p-0 gap-2"):
+        refresh_check = check_panel(backend, controls)
     job_seen: list = [None]
     with panels, ui.tab_panel(status_tab).classes("p-0 gap-2"), ui.row().classes("w-full items-start gap-4"):
         with ui.card().classes("gap-1"):
@@ -382,6 +478,7 @@ def build(backend, client_id: str, actions) -> None:
             sync.text += " (지난 연결)"
         sensors.rows = sensor_rows(board)
         refresh_baseline()
+        refresh_check()
         for b in (servo_button, sweep_button, once_button):
             b.enabled = controls.allowed and board.connected and not board.busy
         job = board.job

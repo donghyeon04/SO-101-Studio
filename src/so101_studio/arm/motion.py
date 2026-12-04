@@ -15,6 +15,7 @@ from .safety import HealthMonitor, Safety
 
 JOINTS = [f.name for f in fields(JointState)]
 HEALTH_PERIOD_S = 0.5  # 온도·부하는 2Hz로만 읽는다 (spec 6.1)
+HEALTH_STALE_S = 1.0  # 상태 루프가 건강 값을 이만큼 못 주면(health_fed) 제어 루프가 직접 읽는다
 DEADMAN_S = 0.3
 ARM_FIVE = JOINTS[:5]  # 그리퍼 앞의 팔 관절
 BLOCKED_ZONE_S = 0.2  # 막힘 감지: 궤적 앞뒤 이 시간은 가속·감속 문턱 (결정 0059)
@@ -69,6 +70,10 @@ class MotionController:
         self.health = HealthMonitor()
         self.last_bus_error: str | None = None  # 마지막 버스·서보 오류 메시지(comm_lost 원인 문장에 쓴다)
         self._next_health = 0.0
+        self.health_fed = False  # True면 건강 값을 상태 루프(feed_health)가 읽어 주고 제어 루프는 버스를 읽지 않는다(중계에서 읽기가 Goal 쓰기를 막지 않게, 12-03)
+        self._fed: dict | None = None
+        self._fed_lock = threading.Lock()  # 제어 잠금과 따로: 상태 루프가 제어 틱을 기다리지 않게
+        self._last_health = self.clock.now()
         self.state = "idle"  # "idle" | "moving" | "teleop" | "stopped" | "fault"
         self.jog_joint_max, self.jog_tool_max = 40.0, 60.0  # 원격 조종 최대 속도 (deg/s, mm/s)
         self._jog = None  # (mode, 속도 벡터, 마지막 입력 시각)
@@ -329,6 +334,8 @@ class MotionController:
             now = self.clock.now()
             tick_dt, prev, err = now - prev, now, None
             with self._lock:
+                if self._job is not None:  # 동작 중 제어 틱(= Goal 쓰기) 간격의 최대: 읽기가 쓰기를 막으면 커진다(ARM-TRACKING tick_max_ms, 12-04)
+                    self._track["tick_max"] = max(self._track.get("tick_max", 0.0), tick_dt)
                 kind = "read"
                 try:
                     self._check_health()
@@ -374,20 +381,37 @@ class MotionController:
         except Exception as e:  # noqa: BLE001 fault 중이라 통신이 안 될 수 있다. 위치를 못 붙잡았다는 사실은 남긴다
             self._emit("fault_hold_failed", "WARN", "ARM-FAULT-HOLD-FAILED", {"reason": reason, "error": repr(e)[:120]})
 
+    def feed_health(self, h: dict) -> None:
+        """상태 루프(2Hz)가 읽은 건강 값을 넘긴다. 다음 제어 틱이 과열·과부하·그리퍼 감시에 쓴다(health_fed일 때)."""
+        with self._fed_lock:
+            self._fed = h
+
     def _check_health(self) -> None:
         now = self.clock.now()
         if self.state == "fault":
             return
         if self.health._comm_down_since is not None:  # 상태 루프가 끊김을 알렸다: 0.5초가 차는 틱에서 바로 fault
             self._fault(self.health.comm_lost(now))
-        if now < self._next_health or self.state == "fault":
+        if self.state == "fault":
+            return
+        h = None
+        if self.health_fed:  # 읽기는 상태 루프가 한다: 새 값이 오면 쓰고, 없으면 기다린다(오래 안 오면 직접 읽는다)
+            with self._fed_lock:
+                h, self._fed = self._fed, None
+            if h is None and now - self._last_health < HEALTH_STALE_S:
+                return
+        elif now < self._next_health:
             return
         self._next_health = now + HEALTH_PERIOD_S
-        h = self.driver.read_health()
+        self._last_health = now
+        fed = h is not None
+        if h is None:
+            h = self.driver.read_health()
         why = self.health.update_health(h, now)
         self._fault(why, self._health_detail(why, h))
         self._check_grip(h, now)
-        self.health.comm_ok(self.clock.now(), "read")  # 건강 읽기가 됐다(읽기 시계만 지운다)
+        if not fed:
+            self.health.comm_ok(self.clock.now(), "read")  # 건강 읽기가 됐다(읽기 시계만 지운다). 상태 루프가 읽은 값이면 그 루프가 note_comm으로 알린다
 
     def _health_detail(self, reason: str | None, h: dict) -> dict | None:
         """과열·과부하·과전류 fault의 관절, 값, 한도 (사람이 읽을 문장에 쓰인다)."""
@@ -446,14 +470,14 @@ class MotionController:
         if tr["profile"] is None:
             return
         zone = {k: {"err_deg": round(max(tr[k][0], 0.0), 3) if tr[k][1] else None, "joint": tr[k][1]} for k in ("accel", "cruise")}  # 그 구간에서 읽은 적이 없으면 null
-        data = {"profile": tr["profile"], "speed_ratio": tr["speed_ratio"], **zone}
+        data = {"profile": tr["profile"], "speed_ratio": tr["speed_ratio"], **zone, "tick_max_ms": round(tr.get("tick_max", 0.0) * 1000, 1)}
         if self._closes_gripper:
             data["grip_close"] = {"err_units": round(max(tr["grip"], 0.0), 3)}
         self._emit("tracking", "INFO", "ARM-TRACKING", data)
 
     @staticmethod
     def _new_track() -> dict:
-        return {"profile": None, "speed_ratio": 1.0, "accel": (-1.0, None), "cruise": (-1.0, None), "grip": 0.0}
+        return {"profile": None, "speed_ratio": 1.0, "accel": (-1.0, None), "cruise": (-1.0, None), "grip": 0.0, "tick_max": 0.0}
 
     def _grip_contact_target(self, actual: JointState, cfg) -> float:
         """접촉: 지금 위치에서 예압만큼 더 닫힌 쪽 (결정 0033)."""

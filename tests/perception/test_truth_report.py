@@ -23,7 +23,7 @@ def test_radar_table_from_sim_r1(r1_run, capsys):
     truth_report.main(["all", "--root", str(root)])
     out = capsys.readouterr().out
     assert "레이더: 9/9이 90mm 안 (100%, 합격 95% 통과)" in out
-    assert out.count("반경 ") == 9 and "(280,150)" in out and "통 안" in out  # R1 자리 (280,150)은 통 무시 원 안이다
+    assert out.count("반경 ") == 9 and "(280,150)" in out and "통 둘레" in out  # R1 자리 (280,150)은 평평한 배출 구역(2026-12-04) 무시 원 바깥 가까이다(통 벽 25mm가 없어 반경 113 → 88)
 
 
 def test_recompute_same_config_matches_recorded(r1_run):

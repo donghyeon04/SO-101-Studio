@@ -52,6 +52,8 @@ class Kinematics:
         self._k = RobotKinematics(urdf_path, "gripper_frame_link", joint_names=ARM_JOINTS)
         for j in ARM_JOINTS if limits else []:  # 풀이기가 우리 관절 한계 안에서 해를 찾게 한다(한계 밖 해를 만들고 나중에 거부하지 않도록)
             self._k.robot.set_joint_limits(j, math.radians(limits[j][0]), math.radians(limits[j][1]))
+        lim = tuple(limits["wrist_roll"]) if limits else None
+        self._roll_limits = lim if lim and not lim[0] < 0 < lim[1] else None  # 0이 한계 밖일 때만(손목 영점 보정, 실물): ik()가 360° 같은 해를 한계 안으로 옮긴다. 0 둘레 한계(시뮬레이션)는 예전 그대로
         # URDF 그리퍼 프레임은 도구 축에 대해 약 3° 돌아가 있다. 영점 자세 기준으로 상수 보정한다.
         self._C = _rotation(0, 0).T @ self._k.forward_kinematics(np.zeros(5))[:3, :3]
         from .gripper import (
@@ -173,12 +175,27 @@ class Kinematics:
         T[:3, 3] = np.array([r.x_mm + PAN_AXIS_X_MM, r.y_mm, r.z_mm]) / 1000
         q = np.array([getattr(seed, j) for j in ARM_JOINTS], float)
         self._sync(q, seed.gripper)
-        for _ in range(max_iter):  # placo는 호출 1번에 한 걸음만 가므로 수렴할 때까지 반복
-            nxt = self._k.inverse_kinematics(q, T, orientation_weight=orientation_weight)[:5]
-            done = np.abs(nxt - q).max() < 1e-3
-            q = nxt
-            if done:
-                break
+        lim = self._roll_limits
+        if lim:  # wrist_roll은 360° 주기라 시드에서 가까운 해를 한계 없이 찾고 한계 안의 같은 해(±360°)로 옮긴다. 한계가 -180..180 밖(손목 영점 보정, 12-03)이면 가까운 해가 한계 밖일 수 있다
+            self._k.robot.set_joint_limits("wrist_roll", math.radians(lim[0] - 360), math.radians(lim[1] + 360))
+        try:
+            for _ in range(max_iter):  # placo는 호출 1번에 한 걸음만 가므로 수렴할 때까지 반복
+                nxt = self._k.inverse_kinematics(q, T, orientation_weight=orientation_weight)[:5]
+                done = np.abs(nxt - q).max() < 1e-3
+                q = nxt
+                if done:
+                    break
+        finally:
+            if lim:
+                self._k.robot.set_joint_limits("wrist_roll", math.radians(lim[0]), math.radians(lim[1]))
+        if lim:
+            r = q[4]
+            for k in (-720, -360, 0, 360, 720):  # 한계 안의 표현이 없으면(서보 이음매 근처) 풀지 못한 것이다
+                if lim[0] <= r + k <= lim[1]:
+                    q[4] = r + k
+                    break
+            else:
+                return None
         out = JointState(*q.tolist(), seed.gripper)
         got = self.fk(out)  # 해가 목표에 닿았는지 확인 (수치 해가 어긋나면 None)
         if math.dist((got.x_mm, got.y_mm, got.z_mm), (pose.x_mm, pose.y_mm, pose.z_mm)) > tol_mm:

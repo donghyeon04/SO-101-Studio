@@ -258,7 +258,7 @@ def make_given(truth: dict, inject: dict, skills, place: dict | None = None) -> 
     g0 = DetectedObject(id=OBJ, x_mm=truth["x_mm"], y_mm=truth["y_mm"], angle_deg=truth["angle_deg"] + inject.get("angle_error_deg", 0.0),
                         width_mm=truth["width_mm"] + inject.get("width_error_mm", 0.0), length_mm=truth["length_mm"],
                         confidence=1.0, source="manual", height_mm=truth["height_mm"] + inject.get("height_error_mm", 0.0))
-    gap = float(skills._needed_gap(g0, tilt_ok=False))
+    gap = float(skills.start_gap(g0, tilt_ok=False))  # max 정책(결정 0088)이면 늘 최대 벌림
     yaw = float(skills._pick_yaw(g0))
     if getattr(skills.cfg, "grasp_approach", "vertical") == "auto" and place:
         from .approach import faces

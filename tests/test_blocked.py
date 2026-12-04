@@ -127,3 +127,4 @@ def test_each_finished_move_logs_its_tracking_error_maxima(tmp_path):
     d = tracking[0]
     assert d["profile"] == "empty" and d["speed_ratio"] == pytest.approx(0.6) and set(d) >= {"accel", "cruise"}
     assert d["accel"]["err_deg"] < 1.0 and d["cruise"]["err_deg"] < 1.0 and d["accel"]["joint"] and d["cruise"]["joint"]
+    assert d["tick_max_ms"] > 0  # 제어 루프 Goal 쓰기 간격 최대(실물 중계 끊김 확인용, 상태 10Hz로는 안 보인다)

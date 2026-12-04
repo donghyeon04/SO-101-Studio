@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ..arm.sim_driver import SimDriver
 from ..core import ports as ports_mod
-from ..core.config import ArmSelectionError, load_robot_ex, load_workspace
+from ..core.config import ArmSelectionError, for_hardware, load_robot_ex, load_workspace
 from ..core.types import DetectedObject, JointState, ToolPose
 from ..service.arm_service import ArmService, plan_goto  # noqa: F401  plan_goto는 테스트가 이 경로로도 쓴다
 
@@ -23,6 +23,7 @@ def make_driver(sim: bool, cfg):
         return SimDriver(cfg.poses.get("home"), object_grip=True)  # 집기가 물체 폭에서 멈춰 쥔 물체가 생긴다(REQ-115, GUI는 REQ-114). 없으면 병렬 쥠 확인이 늘 no_object
     from ..arm.driver import ArmDriver  # lerobot이 필요한 import는 실제 팔을 쓸 때만
 
+    cfg = for_hardware(cfg)  # 손목 영점 보정 offset은 실물에만 걸린다
     return ArmDriver(cfg.pid, cfg.joint_offsets_deg, cfg.servo_acceleration, cfg.gripper_acceleration)
 
 
@@ -71,6 +72,8 @@ def run_task(svc: ArmService, a) -> str:
         run = TruthRun("I1", source.cfg, sim=sim, note=f"log={getattr(svc.logger, 'dir', None)} {a.note}".strip())
         source.record_dir = run.dir
     st = Studio(svc, source, dry_run=a.dry_run)
+    if getattr(a, "truth_layout", None):
+        st.task.demo = None  # I1 정답 배치는 시연 물체가 아니다: 목록 맞추기를 쓰지 않는다
     st.bus.subscribe("task", lambda e: print(f"[{e.state}] {e.object_id or ''} {e.result or ''}".rstrip()))
     if a.step:
         st.task.wait_step = lambda: input("  (Enter: 다음 단계) ")
@@ -251,6 +254,8 @@ def main(argv=None) -> None:
             sys.exit(f"{e}\n후보: " + (", ".join(f"{p['device']}({ports_mod.fmt_id(p)}, 시리얼 {p['serial']})" for p in e.candidates) or "없음"))
         cfg = replace(cfg, port=port)
         print(f"팔 {cfg.arm_name or '(팔 파일 없음)'} ({info['reason']}), 포트 {port} ({why})")
+    if not a.sim:
+        cfg = for_hardware(cfg)  # 실물 전용 값(손목 영점 보정 한계·자세)은 시뮬레이션에 걸지 않는다
     cfg = replace(
         cfg,
         gripper_margin_mm=cfg.gripper_margin_mm if a.margin is None else a.margin,

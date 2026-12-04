@@ -63,7 +63,9 @@ def test_all_alternatives_blocked_is_out_of_bounds_with_the_first_reason(tmp_pat
 
 
 def test_default_off_does_not_precheck(tmp_path):
-    s, _ev = svc(tmp_path, load_robot("config/robot.yaml", gripper="parallel"))  # 기본 self_clear_mm None = 끔 (REQ-119)
+    cfg = load_robot("config/robot.yaml", gripper="parallel")
+    assert cfg.self_clear_mm == 0  # 12-04 기본으로 켰다(사용자 승인)
+    s, _ev = svc(tmp_path, replace(cfg, self_clear_mm=None))  # None = 끔: 계획을 미리 검사하지 않는다 (REQ-119)
     try:
         sk = s.skills
         o = box(232.6, 119.9, 120.0, 30.0, 100.0)

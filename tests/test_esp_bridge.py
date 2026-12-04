@@ -116,3 +116,88 @@ def test_doctor_probes_through_the_relay(monkeypatch):
     r = doctor.probe_servos("esp32:fake")
     assert r["state"] == "ok" and len(r["servos"]) == 6 and r["servos"][0]["model"] == 777 and not r["missing"]
     assert not esp_bridge._HUBS
+
+
+def test_relay_waits_longer_than_direct_wiring_for_a_slow_reply(drv):
+    """12-03 실물: 중계 왕복이 가끔 직결 기준 50ms를 넘어 읽기가 실패했다. 90ms 늦은 응답도 받는다."""
+    fake(drv).reply_delay_s = 0.09
+    bus = drv._robot.bus
+    assert bus.sync_read("Present_Position", normalize=False) == {m: 2048 for m in bus.motors}
+    assert bus.read("Present_Voltage", "gripper", normalize=False) == 0
+
+
+def test_a_lost_read_reply_is_retried_once_and_a_second_loss_still_fails(drv):
+    """읽기는 한 번 더 시도한다. 두 번 연속 잃으면 그대로 실패(그 뒤 0.5초 기준은 모터 컨트롤러 몫)."""
+    bus = drv._robot.bus
+    fake(drv).drop_replies = 1
+    assert bus.sync_read("Present_Position", normalize=False)["gripper"] == 2048
+    fake(drv).drop_replies = 2
+    with pytest.raises(ConnectionError, match="no status packet"):
+        bus.sync_read("Present_Position", normalize=False)
+    assert bus.sync_read("Present_Position", normalize=False)  # 다음 읽기는 다시 된다
+
+
+def test_a_flood_of_sensor_lines_does_not_slow_servo_reads(drv):
+    """CHECK 중 손목 센서 a 줄이 쏟아져도 서보 읽기 20번이 0.5초 안에 끝난다(센서 줄은 JSON을 풀지 않고 초음파 쪽으로)."""
+    import time
+
+    f, bus = fake(drv), drv._robot.bus
+    t0 = time.monotonic()
+    for _ in range(20):
+        for k in range(300):
+            f.push_line(f'{{"t":"a","d":{k},"us":5}}')
+        assert bus.sync_read("Present_Position", normalize=False)
+    assert time.monotonic() - t0 < 0.5
+    assert len(drv._robot.bus.port_handler.hub.readlines()) == 6000  # 센서 줄은 하나도 잃지 않았다
+
+
+def test_hub_stats_record_round_trips_and_lost_replies(drv):
+    bus, hub = drv._robot.bus, drv._robot.bus.port_handler.hub
+    hub._rtt.clear()  # 연결 때의 빠른 읽기는 뺀다
+    fake(drv).reply_delay_s = 0.02
+    for _ in range(5):
+        bus.read("Present_Voltage", "gripper", normalize=False)
+    st = hub.stats()
+    assert st["n"] == 5 and 15 <= st["p50"] <= 80 and st["max"] >= st["p50"] and st["lost"] == 0
+    fake(drv).reply_delay_s = 0.0
+    fake(drv).drop_replies = 1
+    bus.read("Present_Voltage", "gripper", normalize=False)  # 한 번 잃고 재시도로 받음
+    assert hub.stats()["lost"] == 1
+
+
+def test_disconnect_logs_relay_stats(monkeypatch):
+    got = []
+    d = ArmDriver()
+    d.event_sink = lambda kind, level, code, data: got.append((code, data))
+    d.connect("esp32:fake", "esp-test")
+    d._robot.bus.read("Present_Voltage", "gripper", normalize=False)
+    d.disconnect()
+    assert [c for c, _ in got].count("ARM-RELAY-STATS") == 1 and dict(got)["ARM-RELAY-STATS"]["n"] >= 1
+
+
+def test_firmware_bus_lines_take_the_fast_path_split():
+    """실제 펌웨어(esp32_scanner.ino)가 내는 bus·bx 줄 모양은 버스 큐로, 센서·기타 줄은 초음파 줄로 간다(접두어 판별이 펌웨어 형식에 묶여 있다)."""
+    nl = chr(13) + chr(10)
+
+    class Lines(FakeBusTransport):
+        def __init__(self):
+            super().__init__()
+            self.pending = [x + nl for x in ('{"t":"bus","ok":true}', '{"t":"bus","err":"closed","q":7}', '{"t":"bx","q":3,"rx":"ffff01020000fb"}',
+                                             '{"t":"a","d":120,"us":5}', '{"t":"hello","fw":"0.5"}')]
+
+        def readlines(self):
+            out, self.pending = self.pending, []
+            return out
+
+    hub = EspHub(Lines())
+    hub.pump()
+    assert [m.get("ok") or m.get("err") or m.get("rx") for m in hub._bus] == [True, "closed", "ffff01020000fb"]
+    assert [json.loads(x)["t"] for x in hub.readlines()] == ["a", "hello"]
+
+
+def test_read_health_is_six_bus_reads_not_one_per_servo(drv):
+    """12-03 실물: 서보별 read 18번 + sync_read 3번이 중계에서 100~300ms라 Goal 쓰기가 멈췄다. 레지스터마다 sync_read 1번(6번)이다."""
+    n = len(fake(drv).sent)
+    h = drv.read_health()
+    assert len(fake(drv).sent) - n == 6
+    assert set(h["temperature_c"]) == set(drv._robot.bus.motors) and h["voltage_v"] == 0 and h["load_pct"]["gripper"] == 0

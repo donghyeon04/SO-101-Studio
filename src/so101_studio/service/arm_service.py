@@ -18,7 +18,7 @@ from ..arm.reset_probe import decode_status
 from ..arm.safety import MODES, Safety, SafetySettings
 from ..arm.skills import SEEDS, Skills
 from ..arm.teach import Teach
-from ..arm.trajectory import cfg_move_j, cfg_move_l, smooth_l
+from ..arm.trajectory import cfg_move_j, cfg_move_l, max_roll_rate, smooth_l
 from ..core import frames
 from ..core.blackbox import install_excepthooks
 from ..core.calibration import zero_check
@@ -46,9 +46,19 @@ EVENT_LEVEL = {"estop": ("WARN", "ARM-ESTOP"), "locked": ("WARN", "ARM-LOCKED"),
 def plan_goto(kin, cfg, q0: JointState, goal: ToolPose, speed_pct: float):
     """직선(MoveL)으로 못 가면 목표 위 호버 지점으로 MoveJ한 뒤 수직으로 내려간다(pick과 같은 순서).
     호버 높이는 놓기(Skills._heights)처럼 approach_height_mm부터 5mm씩 10mm까지 낮춰 처음 풀리는 것(REQ-089: 새 받침 table_z -2.9에서 높이 55mm 목표는 호버 40이 안 닿는다)."""
-    traj = cfg_move_l(cfg, kin, kin.fk(q0), goal, q0, speed_pct)
-    if traj is not None:
-        return [traj]
+    sp, direct, slowed = speed_pct, None, False
+    for _ in range(3):  # 직선은 손목 회전 속도가 path_roll_v_max_deg_s 이하가 되게 속도를 줄여 계획한다(12-04 실물: 접근 직선에서 손목이 64°/s까지 돌아 wrist_roll이 18° 뒤처져 막혔다)
+        traj = cfg_move_l(cfg, kin, kin.fk(q0), goal, q0, sp)
+        if traj is None:
+            break
+        r = max_roll_rate(traj)
+        if r <= cfg.path_roll_v_max_deg_s:
+            direct = [traj]
+            break
+        slowed, sp = True, sp * cfg.path_roll_v_max_deg_s / r * 0.95
+    if direct is not None and not slowed:
+        return direct
+    hover_plan = None  # 속도를 줄여야 했거나 직선이 안 되면 아래 관절 이동 경로와 견줘 더 짧은 쪽(관절 이동은 큰 손목 회전을 더 빨리 한다)
     for h in [float(h) for h in range(int(cfg.approach_height_mm), 9, -5)] or [float(cfg.approach_height_mm)]:
         hover = replace(goal, z_mm=goal.z_mm + h)
         # 현재 관절로 풀리면 그 답을 쓰고(기존 동작), 못 풀면 Skills._ik처럼 대표 자세들을 씨앗으로 쓴다: 손목을 접은 자세(radar_clear)에서 출발하면 현재 관절만으로는 대부분 실패한다 (REQ-030)
@@ -58,8 +68,12 @@ def plan_goto(kin, cfg, q0: JointState, goal: ToolPose, speed_pct: float):
                 continue
             down = cfg_move_l(cfg, kin, hover, goal, q_hover, speed_pct)
             if down is not None:
-                return [cfg_move_j(cfg, q0, q_hover, speed_pct), down]
-    return None
+                hover_plan = [cfg_move_j(cfg, q0, q_hover, speed_pct), down]
+                break
+        if hover_plan is not None:
+            break
+    plans = [pl for pl in (direct, hover_plan) if pl is not None]
+    return min(plans, key=lambda pl: sum(t.duration_s for t in pl)) if plans else None
 
 
 SERVO_OPEN_UNITS = 3.0  # servo_joints: 접촉 위치보다 이만큼(그리퍼 눈금) 넘게 열어야 여는 목표로 본다
@@ -149,6 +163,7 @@ class ArmService:
         self.collision.set_scene(self.scene, self.ws)
         self.safety.collision = self.collision
         self.ctl = MotionController(self.driver, self.kin, self.safety, self.cfg.control_hz, clock=self._clock)
+        self.ctl.health_fed = True  # 건강 값은 상태 루프(2Hz)가 읽어 넘긴다: 제어 루프가 읽으면 중계에서 Goal 쓰기가 멈춘다(12-03)
         old = self.skills
         self.skills = Skills(self.ctl, self.kin, self.cfg, self.ws, self.speed)
         if getattr(self.driver, "physical_objects", False) and self.cfg.sim_blocked:  # MuJoCo는 추종 오차가 작아 판정할 때만 막힘 문턱을 시뮬레이션 값(robot.yaml sim_blocked)으로 본다. cfg·프리셋 저장값은 실제 설정 그대로
@@ -287,6 +302,7 @@ class ArmService:
             if health_tick:
                 expect = getattr(self.driver, "expect_torque", None)  # 읽기 전에 정한다: 읽는 사이에 켠 토크를 풀림으로 오해하지 않게
                 self._health = self.driver.read_health()  # 온도·부하·토크·Status는 2Hz로만 읽는다
+                self.ctl.feed_health(self._health)
                 self._volt_hist.append((time.monotonic(), self._health.get("voltage_v", 0.0)))
                 self._check_torque(expect)
                 if max(self._health.get("load_pct", {}).values(), default=0.0) >= LOAD_PROBE_PCT:
@@ -611,8 +627,16 @@ class ArmService:
             raise ValueError("경로 점이 모두 같습니다(서로 다른 점이 2개 이상 있어야 합니다)")
         full = dedupe([cur, *poses])
         merged = smooth_l(self.kin, full, q0, v, a) if len(full) > 1 else None
+        entry = None
+        if merged is not None and max_roll_rate(merged) > self.cfg.path_roll_v_max_deg_s:  # 손목이 많이 돌아야 하면(실물 wrist_roll은 빠르면 뒤처져 막힌다) 접근을 따로 떼어 손목이 상한 안이 되게 느리게 간다
+            merged, entry = None, self._slow_entry(dedupe([cur, poses[0]]), q0, v, a)
         if merged is not None:
             pre, runs = [], [merged]
+        elif entry is not None:
+            tr = smooth_l(self.kin, path, entry.sample(entry.duration_s), v, a)
+            if tr is None:
+                return [], [], "ik_fail", None
+            pre, runs = [entry], [tr]
         else:
             pre = plan_goto(self.kin, self.cfg, q0, poses[0], self.speed)  # 직선으로 못 가면 위에서 수직으로 내려가는 안전 경로
             if pre is None:
@@ -628,6 +652,21 @@ class ArmService:
             if why := self.safety.check_path(tr):
                 return [], [], "out_of_bounds", why
         return pre, runs, None, None
+
+    def _slow_entry(self, poses, q0, v: float, a: float):
+        """접근 직선(poses = [지금, 첫 점])을 손목 회전이 path_roll_v_max_deg_s 이하가 되게 속도를 줄여 계획한다. 못 하면 None(호출하는 쪽이 관절 이동으로 간다)."""
+        if len(poses) < 2:
+            return None
+        cap = self.cfg.path_roll_v_max_deg_s
+        for _ in range(3):
+            tr = smooth_l(self.kin, poses, q0, v, a)
+            if tr is None:
+                return None
+            r = max_roll_rate(tr)
+            if r <= cap:
+                return tr
+            v *= cap / r * 0.95
+        return None
 
     def _path_pose(self, x: float, y: float, z_mm: float, yaw: float, tip: np.ndarray) -> ToolPose:
         """경로 점(손끝 xy, 작업대 면 위 높이)을 팔에 보낼 ToolPose로. 센서 경로 → 손끝 경로 변환은 여기서 하지 않는다(check.py 한 곳, ultrasonic-spec 8.2절)."""

@@ -13,6 +13,7 @@ from . import esp_bridge
 from .logged_bus import LoggedBus
 
 JOINTS = [f.name for f in fields(JointState)]
+HEALTH_YIELD_S = 0.003  # 건강 읽기 사이에 제어 루프가 버스를 가져가도록 쉬는 시간
 
 
 def _locked(fn):
@@ -106,6 +107,12 @@ class ArmDriver:
         self.connect_info = {"torque_on_at_connect": was_on, "writes": [list(w) for w in writes]}  # 이벤트 기록에 남긴다: 팔이 떨어지면 원인을 찾는 단서
     def disconnect(self) -> None:
         if self._robot:
+            hub = getattr(self._robot.bus.port_handler, "hub", None)
+            if hub is not None and self.event_sink:  # ESP32 중계였다면 왕복 분포를 남긴다(패킷 대기 시간을 정하는 근거)
+                try:
+                    self.event_sink("relay_stats", "INFO", "ARM-RELAY-STATS", hub.stats())
+                except Exception:  # noqa: BLE001, S110 기록 실패가 연결 해제를 막지 않는다
+                    pass
             try:
                 self._robot.bus.disconnect(disable_torque=False)  # 팔이 떨어지지 않게 토크는 그대로 둔다
             except Exception:  # noqa: BLE001, S110 포트가 이미 사라졌어도(USB 빠짐) 다시 연결할 수 있게 끝까지 정리한다
@@ -136,19 +143,32 @@ class ArmDriver:
         self._bus.sync_write("Goal_Position", {j: v + self.offsets.get(j, 0.0) for j, v in asdict(q).items()})
 
     @_locked
+    def _locked_sync_read(self, register: str):
+        return self._bus.sync_read(register, normalize=False)
+
+    def _sync_read(self, register: str):
+        """건강 읽기 1번. 끝나고 잠깐 쉰다: 파이썬 잠금은 공정하지 않아 읽는 쪽이 바로 다시 쥐면 기다리던 제어 루프의 Goal 쓰기가 뒤 읽기들 끝까지 밀린다(12-03 중계 시험)."""
+        out = self._locked_sync_read(register)
+        time.sleep(HEALTH_YIELD_S)
+        return out
+
     def read_health(self) -> dict:
-        bus = self._bus
-        cur_ma = {m: (v & 0x7FFF) * 6.5 for m, v in bus.sync_read("Present_Current", normalize=False).items()}
+        """서보 6개의 건강 값. 레지스터마다 sync_read 1번(6번)이고, 읽기마다 버스 잠금을 따로 쥔다: 중계(ESP32)에서는 읽기 1번이 수 ms라 한꺼번에 쥐면
+        그동안 제어 루프의 Goal 쓰기가 멈춰 팔이 끊겨 보인다(12-03, 서보별 read 18번이 100~300ms). 쓰기는 읽기 사이에 끼어 든다."""
+        cur_ma = {m: (v & 0x7FFF) * 6.5 for m, v in self._sync_read("Present_Current").items()}
+        temp = self._sync_read("Present_Temperature")
+        load = self._sync_read("Present_Load")
+        volt = self._sync_read("Present_Voltage")
         return {
-            "temperature_c": {m: bus.read("Present_Temperature", m) for m in bus.motors},
-            "load_pct": {m: abs(bus.read("Present_Load", m)) / 10 for m in bus.motors},
-            "voltage_v": min(bus.read("Present_Voltage", m) for m in bus.motors) / 10,
+            "temperature_c": dict(temp),
+            "load_pct": {m: abs(v) / 10 for m, v in load.items()},
+            "voltage_v": min(volt.values()) / 10,
             # 6개 서보 전류 합(mA). 레지스터 값 x 6.5mA 추정이고 전압 강하와 상관이 -0.84로 쓸 만하다(powertest)
             "current_ma": sum(cur_ma.values()),
             "current_ma_by_joint": cur_ma,
             # 2Hz 묶음에 붙인 두 번의 sync_read: 켜져 있어야 할 토크가 풀렸는지(ARM-TORQUE-LOST)와 서보 Status 비트(과부하 0x20 등)
-            "torque": dict(bus.sync_read("Torque_Enable", normalize=False)),
-            "status_bits": dict(bus.sync_read("Status", normalize=False)),
+            "torque": dict(self._sync_read("Torque_Enable")),
+            "status_bits": dict(self._sync_read("Status")),
         }
 
     @_locked

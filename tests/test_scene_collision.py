@@ -183,10 +183,10 @@ def test_self_contact_is_rejected_and_leaving_is_allowed(pkin):
     assert s.check_goal(home) is None
 
 
-def test_self_contact_is_off_by_default_until_req_120_121():
+def test_self_contact_is_on_by_default():
     from so101_studio.core.config import load_robot
 
-    assert load_robot("config/robot.yaml").self_clear_mm is None  # 설계서는 0, 집기·CHECK 피하기(REQ-120·121) 뒤 켠다
+    assert load_robot("config/robot.yaml").self_clear_mm == 0  # 2026-12-04 사용자 승인으로 켰다(집기·CHECK 피하기 REQ-120·121 뒤). 끄려면 null
 
 
 def test_self_contact_off_skips_the_hand_body_distance(kin):

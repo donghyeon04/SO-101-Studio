@@ -1,5 +1,6 @@
 """REQ-025: 작업 실행의 CHECK·RESCAN·prefetch·note_failure·give_up (스텁으로 논리를, 마지막 시험은 --sim 팔과 FakeESP32로 끝까지)."""
 import dataclasses
+import json
 import math
 import threading
 import time
@@ -114,6 +115,22 @@ def test_check_confirms_then_picks_with_prefetch_and_offset():
     assert res["picked"] == ["us-1"] and arm.ctl.trace is None  # 끝나면 틱 기록을 뗀다
 
 
+def test_record_dir_follows_the_run_folder_across_reconnects_but_not_a_truth_dir():
+    """GUI는 다시 연결하면 TaskRunner만 새로 만들고 소스는 그대로 쓴다: 자동으로 넣은 record_dir은 새 실행 폴더로 바뀌고, 정답 기록이 지정한 폴더는 그대로다."""
+    src = StubSource([[]])
+    src.record_dir = None
+    for n in (1, 2):
+        arm = StubArm()
+        arm.logger = types.SimpleNamespace(dir=f"runs/{n}")
+        src.scans = [[]]
+        run(runner(src, arm))
+        assert src.record_dir == f"runs/{n}"
+    src.record_dir, arm.logger = "truth", types.SimpleNamespace(dir="runs/3")  # 사람이 정한 폴더
+    src.scans = [[]]
+    run(runner(src, arm))
+    assert src.record_dir == "truth"
+
+
 def test_empty_check_drops_candidate_and_redecides_without_rescan():
     src = StubSource([[cand(1, 300, 190), cand(2, 300, 230)], []], exists={"us-1": False})
     res, seen = run(runner(src))
@@ -124,13 +141,25 @@ def test_empty_check_drops_candidate_and_redecides_without_rescan():
 
 def test_far_candidate_is_checked_with_margin_and_picked_only_if_confirmed_inside_pick_reach():
     """REQ-065: 확인 전 후보는 집기 범위 최대(250) + 여유(60)까지 고른다. 집는 것은 CHECK가 확정한 위치가 집기 범위 안일 때만."""
-    src = StubSource([[cand(1, 300, 330), cand(2, 300, 320), cand(3, 300, 400)], []])  # 반경 280·270(여유 안)·350(여유 밖)
+    src = StubSource([[cand(1, 250, 325), cand(2, 300, 320), cand(3, 300, 400)], []])  # 반경 약 280·270(여유 안)·350(여유 밖). 1과 2는 40mm 넘게 떨어져 있다
     src.moved = {"us-1": (300.0, 280.0)}  # us-1은 실제 반경 230, us-2는 그대로 270(집기 범위 밖)
     res, seen = run(runner(src))
     assert res["picked"] == ["us-1"]
     assert ("CHECK", "us-2", "unreachable") in states(seen) and "check:us-3" not in src.calls
     decide = next(e for e in seen if e.state == "DECIDE")
     assert [r["reachable"] for r in decide.detail["objects"]] == [True, True, False]
+
+
+def test_spot_confirmed_out_of_reach_is_not_checked_again_under_a_new_id():
+    """실물 runs/20261204-034324: 확정 위치가 집기 범위 밖인 물체를 RESCAN마다 새 id로 다시 CHECK했다. 그 후보·확정 자리 40mm 안은 이번 실행 동안 고르지 않는다."""
+    src = StubSource([[cand(1, 300, 330)]], rescans=[[cand(2, 302, 332), cand(3, 300, 345)]])
+    src.moved = {"us-1": (300.0, 370.0)}  # 확정 위치는 범위 밖. us-2는 후보 자리 옆, us-3은 확정 자리 옆(25mm)
+    tr = runner(src)
+    res, _ = run(tr)
+    assert res["end"] == "no_objects" and [c for c in src.calls if c.startswith("check:")] == ["check:us-1"]
+    tr.source = StubSource([[cand(4, 300, 330)]])  # 실행을 다시 시작하면 다시 본다
+    run(tr)
+    assert "check:us-4" in tr.source.calls
 
 
 def test_rescan_when_no_candidate_once_then_done():
@@ -230,7 +259,9 @@ def sim_studio(tmp_path, driver=SimDriver, spread=SPREAD, cfg=CFG):
     arm = ArmService(driver(cfg.poses["home"]), cfg, WS, speed_pct=100, log_root=str(tmp_path / "runs"))
     assert arm.connect()[0]
     src = make_ultrasonic_source(arm, sim=True, boxes=boxes)
-    return Studio(arm, src, dry_run=True), src, arm
+    st = Studio(arm, src, dry_run=True)
+    st.task.demo = None  # 가상 ESP32 상자는 시연 물체가 아니다
+    return st, src, arm
 
 
 @pytest.mark.slow
@@ -249,6 +280,20 @@ def test_sim_three_objects_end_to_end(tmp_path):
     assert not src.esp.boxes  # 집어 간 물체는 가상 작업대에서도 사라졌다
     rows = [r for r in st.summary.to_dict(res)["per_object"] if r.get("check") == "ok"]  # 확인에 실패한 후보 행도 있을 수 있다
     assert len(rows) == 3 and all(r["check_s"] > 0 and r["radar_s"] > 0 for r in rows)
+    arm.disconnect()
+
+
+@pytest.mark.slow
+def test_sim_run_keeps_check_raw_data_in_the_run_folder(tmp_path):
+    st, src, arm = sim_studio(tmp_path)
+    st.start(blocking=True)
+    run = arm.logger.dir
+    assert src.record_dir == run
+    files = sorted((run / "checks").glob("*.json"))
+    assert files and list((run / "scans").glob("*.json"))
+    data = json.loads(files[0].read_text(encoding="utf-8"))
+    pts = [p for s in data["segments"] for p in s["points"]]
+    assert pts and all(len(p) == 4 for p in pts) and data["candidate"] and data["status"]  # 점마다 (x, y, 센서 z, d)
     arm.disconnect()
 
 
@@ -358,8 +403,9 @@ def test_drop_zone_is_not_a_candidate_and_follows_reload(tmp_path):
     assert arm.connect()[0]
     src = make_ultrasonic_source(arm, sim=True, boxes=boxes)
     st = Studio(arm, src, dry_run=True)
+    st.task.demo = None
     src.ignore_zones = [(10.0, 10.0, 5.0)]  # 소스 고유 영역은 남는다
-    assert any(math.hypot(o.x_mm - zone["x_mm"], o.y_mm - zone["y_mm"]) < 40 for o in src.scan().objects)  # 넘기기 전에는 후보(시험이 의미 있다)
+    assert any(math.hypot(o.x_mm - zone["x_mm"], o.y_mm - zone["y_mm"]) < 60 for o in src.scan().objects)  # 넘기기 전에는 후보(시험이 의미 있다). 구역(x 480)이 판(425) 밖이라 가까운 면 쪽 439로 잡혀 중심에서 41mm다
     st.task.refresh_ignore_zones()
     st.task.refresh_ignore_zones()  # 두 번 불러도 겹치지 않는다
     mine = (zone["x_mm"], zone["y_mm"], math.hypot(zone["w_mm"] / 2, zone["h_mm"] / 2) + WS.safety_margin_mm)  # 사각형 구역: 반 대각선 + 안전 여유 (11.3.5)

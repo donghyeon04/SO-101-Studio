@@ -4,7 +4,7 @@ robot_base_in_table: {x_mm: 212.7, y_mm: 21.7, yaw_deg: 90}   # 결정 0077(0067
 # 사각형 {x_mm, y_mm: 가운데, w_mm·h_mm: 크기, slot_mm: 칸 간격}이면 slot_mm 격자의 칸에 로봇 원점에 가까운 빈 칸부터 놓고, 집기 범위(reach_mm) 밖의 칸은 뺀다.
 # 가득 차면 stopped(drop_zone_full). {x_mm, y_mm}만 있는 옛 점 형식은 한 점에 겹쳐 놓고 ARM-PLACE-SAME-SPOT 경고 (arm-software-spec 11.3.5). 기본값은 시험값: 작업대 조립 뒤 실측 위치로.
 drop_zones:
-  right: {type: bin, x_mm: 355, y_mm: 80, w_mm: 110, h_mm: 110, wall_mm: 25}   # 결정 0067 시작값(오른쪽 앞 귀퉁이, 통 가운데 반경 약 152mm). H-6 실측으로 고친다
+  right: {x_mm: 355, y_mm: 80, w_mm: 110, h_mm: 110, slot_mm: 75}   # 2026-12-04 사용자: 배출 구역은 통이 아니라 평평한 바닥(다른 판과 같게, 구조물 없음). 결정 0067의 통(type: bin, wall 25)을 같은 자리·크기의 평평한 사각형으로 바꿈. 칸 75mm = 폭 58mm 물체 + 여유(11.3.5), 2x2칸, 큰 물체는 5mm 촘촘한 후보. 통으로 되돌리려면 type: bin, wall_mm: 25
 safety_margin_mm: 10
 candidate_reach_margin_mm: 60   # 확인(CHECK) 전 레이더 후보는 reach_mm 최대 + 이 값까지 고른다(후보가 실제보다 멀게 보인다, REQ-065). CHECK로 확정한 위치와 수동 입력은 reach_mm 그대로
 reach_mm: {min: 100, max: 230}   # '집기 범위'(pick_reach_mm): 로봇 원점에서 수직 하강으로 집을 수 있는 반경(병렬·단동식 둘 다 되는 범위). 손끝 방향이 자유로운 움직임 범위는 ArmService.reach_ranges가 계산한다. 근거 measurements.md "H-2 뒤 집기 범위"(table_z -2.9 CAD 값 기준, H-6 실측 뒤 다시 계산). 도달 밖 물체는 작업에서 제외

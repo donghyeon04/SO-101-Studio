@@ -18,7 +18,7 @@ from ..arm.kinematics import Kinematics
 from ..arm.sim_driver import SimDriver, make_sim_driver
 from ..core import logread
 from ..core.calibration import find_calibration
-from ..core.config import arm_files, load_robot_ex, load_workspace
+from ..core.config import arm_files, for_hardware, load_robot_ex, load_workspace
 from ..core.ports import PortChoiceError, list_serial_ports, pick_port
 from ..core.scene import load_scene
 from ..core.types import DetectedObject, JointState, MotionResult, ToolPose
@@ -171,6 +171,8 @@ class Backend:
                  viser_port: int | None = None, real_driver=None, arm_name: str | None = None, serials=(), port: str | None = None, first_report: dict | None = None,
                  viser_host: str = "127.0.0.1", share: bool = False, web_port: int = 8080, sim_engine: str = "kinematic", sim_viewer: bool = False):
         cfg, self.arm_info = load_robot_ex(arm=arm_name, serials=serials)
+        if real_driver is not None:
+            cfg = for_hardware(cfg)  # 실물 전용 값(손목 영점 보정 한계·자세). 실물이 없는 시뮬레이션 GUI에는 걸지 않는다
         self._arm_option = arm_name
         self._first_report = first_report  # 팔을 연결하기 전에 포트를 열어 읽은 점검 결과
         self.sim_notice: str | None = None  # 실물 팔에 연결하지 못해 시뮬레이션으로 켰을 때 화면 위에 띄우는 안내(app.main)
@@ -208,12 +210,15 @@ class Backend:
         self._planning = False
         self._record_name: str | None = None
         self.program_run: programs.Run | None = None
-        for arm in self._arms():
-            ok, msg = arm.connect(port if arm is self.real else None)
-            if not ok:
-                raise RuntimeError(msg)
         # 궤적 계산용으로 따로 둔다(팔의 Kinematics는 다른 스레드도 쓴다). 만드는 동안 파이썬 전체가 1초 넘게 멈춰, 감시 프로세스가 켜진 뒤에 만들면 앱이 강제 종료된다
         self._path_kin = Kinematics(cfg.urdf, self.arm.ws.base, cfg.joint_limits_deg)
+        # 실제 팔은 맨 마지막에 연다: 시뮬레이션 팔 연결(URDF 1.7초)도 파이썬을 멈추고, ESP32 중계(결정 0082)의 침묵 감시는 1.0초라 그사이 버스가 닫힌다
+        for arm in self._arms()[::-1]:
+            ok, msg = arm.connect(port if arm is self.real else None)
+            if not ok:
+                if arm is self.real:  # 먼저 연 시뮬레이션 팔을 닫는다(app.open_backend가 시뮬레이션만으로 새로 띄운다)
+                    self.sim.disconnect()
+                raise RuntimeError(msg)
         self.arm.status_stream(self.state.update)
         self.health = ServoHealth()
         self.arm.status_stream(self.health.update)
@@ -224,6 +229,11 @@ class Backend:
         self._device_job: str | None = None  # 장치 작업(기준값 재기·probe) 이름. 켜진 동안 조그·작업·연결 바꾸기를 막는다(12.13)
         self._device_lock = threading.Lock()  # 두 번 눌러도 장치 작업은 하나만
         self._baseline_pending: tuple | None = None  # (소스, 잰 파일, Baseline): [이 기준값 쓰기] 전까지 지금 기준값은 그대로
+        self.us_config_path = Path("config/ultrasonic.yaml")  # A0 [이 값 저장]이 고치는 파일(load_config 기본과 같음)
+        self.check_lines: list[str] = []  # A0·A1 진행 글(run_a1 out)
+        self._check_wait: dict | None = None  # 사람이 물체를 놓기를 기다리는 회 {item, ev, ok}
+        self._check_cancel = False
+        self._a0_pending: tuple | None = None  # (소스, a0_result): [이 값 저장] 전까지 설정 파일은 그대로
         # 페이지 모듈과 순환하지 않게 여기서 부른다
         from .sensors.ultrasonic_view import UltrasonicLog
 
@@ -924,6 +934,112 @@ class Backend:
         finally:
             self._device_job = None
 
+    # ---- 장치 작업: 팔 센서 보정 A0·정답 기록 A1 (gui-spec 12.13 PR3, 엔진 service/check_test.run_check_test)
+    def run_check(self, sub: str, obj_text: str | None = None, *, seed: int = 0, offset: float = 30.0, reps: int = 1, note: str = "") -> dict | str:
+        """A0(a0)·A1(a1) 한 번. 회마다 사람이 [놓았음]/[그만](check_answer)을 누를 때까지 기다린다(가상이면 누를 때 가상 물체를 놓는다).
+        E-STOP·[정지]·조작 화면 끊김(stop_task)이 기다림을 풀고 그 회에서 끝낸다. 결과 dict(summary·dir·a0) 또는 이유. 스레드에서 부른다."""
+        from ..perception.ultrasonic.model import Box
+        from ..service.check_test import parse_obj, run_check_test
+
+        try:
+            parse_obj(sub, obj_text)
+        except ValueError as e:
+            return str(e)
+        if why := self._claim_device("팔 센서 보정 A0" if sub == "a0" else "정답 기록 A1"):
+            return why
+        src, arm = self.perception_source, self.arm  # 실물이 있으면 실행 방식과 상관없이 실물 팔(arm)
+        sim = self.perception_kind == "sim"
+        esp = getattr(src, "esp", None) if sim else None
+        boxes, old_dir = (esp.boxes if esp else None), src.record_dir
+        self._check_cancel, self.check_lines, self._a0_pending = False, [], None
+        kept: dict = {}
+
+        def place(item):
+            if self._check_cancel:  # [정지]·E-STOP 뒤에는 A0 2~5회도 더 돌지 않는다
+                return None
+            if "t" in kept:  # A0는 첫 회에만 묻고 2~5회는 같은 막대(CLI place0과 같음)
+                return kept["t"]
+            if not self._check_place_wait(item):
+                return None
+            t = item["truth"]
+            if esp:
+                esp.boxes = [Box(t["x_mm"], t["y_mm"], 0.0 if t["angle_deg"] is None else t["angle_deg"], t["width_mm"], t["length_mm"], t["height_mm"])]
+            if sub == "a0":
+                kept["t"] = t
+            return t
+
+        speed = arm.speed
+        capped = min(speed, DEVICE_SPEED_PCT)
+        try:
+            arm.set_speed(capped)
+            arm.enable_torque()
+            r = run_check_test(arm, src, sub, place, obj_text=obj_text, sim=sim, note=note, seed=seed, offset=offset, reps=reps, out=self.check_lines.append)
+            if r["a0"] is not None:
+                self._a0_pending = (src, r["a0"])
+            arm.log_event("check_test", {"sub": sub, "dir": str(r["dir"]), "rows": len(r["res"])})
+            return {"summary": r["summary"], "dir": str(r["dir"]), "a0": r["a0"]}
+        except Exception as e:  # noqa: BLE001  링크 끊김·시간 초과·이상한 값 무엇이든 화면에 이유를 보인다
+            return f"{'A0' if sub == 'a0' else 'A1'}을 끝내지 못했습니다: {e}"
+        finally:
+            src.record_dir = old_dir
+            if esp:
+                esp.boxes = boxes
+            if arm.speed == capped:  # 도는 동안 사람이 바꾼 속도는 그대로 둔다
+                arm.set_speed(speed)
+            self._check_wait, self._device_job = None, None
+
+    def _check_place_wait(self, item: dict) -> bool:
+        """물체를 놓을 자리(item)를 화면에 걸고 [놓았음]이면 True, [그만]·취소면 False."""
+        w = {"item": item, "ev": threading.Event(), "ok": False}
+        self._check_wait = w
+        while not w["ev"].wait(0.2) and not self._check_cancel:
+            pass
+        self._check_wait = None
+        return w["ok"] and not self._check_cancel
+
+    def check_answer(self, ok: bool) -> None:
+        """[놓았음](True)·[그만](False). 기다리는 회가 없으면 아무 일 없음."""
+        if w := self._check_wait:
+            w["ok"] = ok
+            w["ev"].set()
+
+    def _cancel_check(self) -> None:
+        self._check_cancel = True
+        if w := self._check_wait:
+            w["ev"].set()
+
+    def save_a0(self) -> str | None:
+        """[이 값 저장]: A0 고칠 값으로 config/ultrasonic.yaml의 오프셋 한 줄(_a0_key)만 바꾸고(주석 유지) 지금 소스에도 넣는다. 못 하면 이유."""
+        p = self._a0_pending
+        if p is None or p[0] is not self.perception_source or p[1]["state"] != "fix":
+            return "먼저 A0를 돌려 고칠 값을 얻으세요"
+        if self.task_running() or self._device_job:
+            return BUSY_TEXT
+        new = p[1]["new_offset"]
+        path = Path(self.us_config_path)
+        text = path.read_text(encoding="utf-8")
+        key = self._a0_key()
+        line = key + ": {{x: {x:g}, y: {y:g}, z: {z:g}}}".format(**new)
+        text, n = re.subn(r"(?m)^" + key + r":\s*\{[^}\n]*\}", line, text)
+        if n != 1:
+            return f"{path}에서 {key} 줄을 찾지 못했습니다"
+        path.write_text(text, encoding="utf-8")
+        src = p[0]
+        src.cfg["arm_sensor_offset_mm"] = type(src.cfg)(new)  # 작업 시작(TaskRunner)이 이 값을 팔에 넘긴다
+        self.arm.set_sensor_offset(dict(new))
+        self._a0_pending = None
+        self.arm.log_event("a0_offset_write", {"to": str(path), "key": key, **new})
+        return None
+
+    def _a0_key(self) -> str:
+        """A0 저장 줄: 실물 소스는 실물만 덮는 arm_sensor_offset_real_mm(#700, 결정 0086), 가상은 arm_sensor_offset_mm."""
+        return "arm_sensor_offset_mm" if self.perception_kind == "sim" else "arm_sensor_offset_real_mm"
+
+    def a0_local_override(self) -> bool:
+        """ultrasonic.local.yaml에 저장할 줄(_a0_key)이 있으면 저장한 값을 덮는다(화면 경고)."""
+        local = Path(self.us_config_path).with_name("ultrasonic.local.yaml")
+        return local.exists() and re.search(r"(?m)^" + self._a0_key() + ":", local.read_text(encoding="utf-8")) is not None
+
     def draw_recognition(self) -> None:
         """작업 공간 3D의 인식 겹을 기록(us_log)이 바뀔 때만 다시 그린다. 화면 타이머가 부른다(버스 콜백에서 Viser를 부르지 않는다, 12.11)."""
         if self.scene is None:
@@ -1052,6 +1168,7 @@ class Backend:
             self.studio.resume()
 
     def stop_task(self) -> None:
+        self._cancel_check()  # A0·A1이 사람을 기다리는 중이면 푼다
         self.paused = False
         self.studio.stop()
         self.stop_all()
@@ -1621,6 +1738,7 @@ class Backend:
         서보에 정지 자세를 쓰지 못한 팔이 있으면 그 이유(화면이 경고로 보인다), 모두 됐으면 None."""
         failed = []
         try:
+            self._cancel_check()
             self.record_finish()  # 기록 중에는 토크가 꺼져 있어 정지 명령만으로는 팔이 서지 않는다
             self.paused = False
             self.studio.stop()

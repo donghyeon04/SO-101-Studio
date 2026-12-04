@@ -332,6 +332,13 @@ def smooth_l(kin, poses, seed: JointState, v_mm_s: float, a_mm_s2: float, step_m
     return SplineTrajectory(s, np.array(wp), shape, cusps)
 
 
+def max_roll_rate(tr, dt: float = 0.1) -> float:
+    """궤적에서 wrist_roll 속도 최대(°/s). 0.1초 간격으로 표본을 뽑아 본다."""
+    ts = np.linspace(0.0, tr.duration_s, min(int(tr.duration_s / dt) + 2, 600))  # 계획이 터져 아주 긴 궤적이어도 표본은 600개까지(안전망은 호출하는 쪽)
+    roll = np.array([tr.sample(t).wrist_roll for t in ts])
+    return float(np.abs(np.diff(roll)).max() / (ts[1] - ts[0]))
+
+
 def move_l(kin, start, goal, seed: JointState, v_mm_s: float, a_mm_s2: float = 500.0,
            step_mm: float = 5.0, profile: str = "quintic", j_mm_s3: float = 3000.0) -> LineTrajectory | None:
     """start→goal(ToolPose)를 직선으로 잇는다. 점 하나라도 IK가 실패하거나 해가 튀면 전체를 거부(None)한다."""

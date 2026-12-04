@@ -402,6 +402,7 @@ class Probe:
 
     def _run(self):
         c, half = self.cfg.check, self.cfg.beam_half_deg
+        size_half = c.get("size_beam_half_deg") or half  # 크기 보정용 빔 반각(실물은 센서가 작은 물체 가장자리를 좁게 본다)
         cand = (self.cand.x_mm, self.cand.y_mm)
         if c.approach_line:  # T8: 팔 원점에서 후보로 가는 방향이 첫 선
             dx, dy = cand[0] - self.origin[0], cand[1] - self.origin[1]
@@ -460,7 +461,7 @@ class Probe:
                    abs((h4["xy"][0] - ctr[0]) * u3[0] + (h4["xy"][1] - ctr[1]) * u3[1]) if h4 else 0.0)
 
         def size(h):
-            return max(h["extent"] - 2 * beam_radius(h["z"], h["h"], half), 0) if h else 0.0
+            return max(h["extent"] - 2 * beam_radius(h["z"], h["h"], size_half), 0) if h else 0.0
 
         hs = [h for h in (h1, h2, h3, h4) if h]
         conf = 0.5 + 0.5 * min(R, 1)

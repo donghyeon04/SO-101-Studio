@@ -74,7 +74,7 @@ python -m so101_studio.perception.ultrasonic.radar_check --port COM(ESP32) cente
 | B2 면 각도 한계 | 레이더 센서를 작업대 면 위 수평으로, 200mm 앞 상자를 5°씩 돌린다 | `bench --port COM --k r --n 10 --gap 60 --label B2-<각도>` | 메아리가 끊기는(outlier/none이 올라가는) 각도 |
 | B4-1 서보 지연 | 정면(90°) 약 300mm에 폭 30mm 이상 단단한 물체 하나만 | `radar_check --port COM lag` | \|지연\| 3° 이하 |
 | B4-2 정지 떨림 | 같은 물체 앞 | `radar_check ... center` 뒤 `bench --port COM --k r --n 200 --label B4-jitter` | 표준편차가 작고 최대-최소가 몇 mm 안 |
-| R1 레이더 단독 | 물체를 치운 판(팔은 시야 밖, **배출 통은 제자리**: 통이 기준값에 들어가야 통 벽이 후보로 나오지 않는다)에서 기준값, 그 뒤 물체 1개를 3×3 자리(x 150/215/280, y 150/190/230 mm, 작업대 좌표)에 3번씩 | 먼저 `radar_check --port COMx calibrate`(물체 없음, 통은 둔다) → `radar_check --port COMx r1 --obj 폭x길이x높이`(예 `40x80x40`, 자리마다 물체를 놓고 Enter, 3회. 정답 쌍이 `runs/ultrasonic-truth/<시각>-R1/`에 남는다) | 후보가 실제 중심에서 90mm 안인 비율 95%(27개 중 26개) 이상 |
+| R1 레이더 단독 | 물체를 치운 판(팔은 시야 밖, **2026-12-04부터 배출 통이 없다(결정 0089), 맨 판**)에서 기준값, 그 뒤 물체 1개를 3×3 자리(x 150/215/280, y 150/190/230 mm, 작업대 좌표)에 3번씩 | 먼저 `radar_check --port COMx calibrate`(물체 없음, 통은 둔다) → `radar_check --port COMx r1 --obj 폭x길이x높이`(예 `40x80x40`, 자리마다 물체를 놓고 Enter, 3회. 정답 쌍이 `runs/ultrasonic-truth/<시각>-R1/`에 남는다) | 후보가 실제 중심에서 90mm 안인 비율 95%(27개 중 26개) 이상 |
 
 R1에서 후보가 좌우 거울이면(물체가 오른쪽인데 왼쪽으로 나옴) 펌웨어 `openrb_servo.ino`의 `DIR`을 +1/−1로 뒤집어 다시 올린다. 90°가 정면이 아니면 브래킷을 90° 단위로 다시 끼운다.
 

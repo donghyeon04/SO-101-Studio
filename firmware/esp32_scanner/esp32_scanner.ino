@@ -5,7 +5,8 @@
 // 측정 줄의 "us"는 그 측정의 트리거 시각(µs)이다. 팔 위치와 맞출 때 메아리 왕복의 절반(최대 약 3.5ms)이 더해진다.
 #include <Arduino.h>
 
-const char *FW = "0.5";  // 0.5: 팔 Feetech 버스 UART1 중계(bus·bx, 결정 0082)
+const char *FW = "0.6";  // 0.6: 에코 시각을 GPIO 인터럽트로(pulseIn 없음), USB 수신·버스 중계를 core 0 태스크로, 수신 버퍼 4096. 중계와 레이더 측정이 서로 안 끊는다
+// 0.5: 팔 Feetech 버스 UART1 중계(bus·bx, 결정 0082)
 // 0.4: 핀을 실제 배선에 맞춤
 //  // 0.4: 핀을 실제 배선(하드웨어 담당 브링업 패키지 2026-11-30)에 맞춤
 const int TRIG_R = 25, ECHO_R = 32;  // 레이더(모터 쪽 센서). 실제 배선 기준(0.3까지는 ECHO 26)
@@ -91,22 +92,37 @@ void setServoDriver(bool dxl) {
   servoWrite(90);
 }
 
+// 에코 시각: GPIO 인터럽트가 상승·하강 시각(µs)을 적는다. pulseIn은 바쁜 대기라 중계 태스크에 끊기면 폭이 늘거나 시간 초과(null)가 났다(0.5, 12-03).
+struct Echo { volatile uint32_t rise, fall; volatile bool haveRise, haveFall; int pin; };
+Echo echoR = {0, 0, false, false, ECHO_R}, echoA = {0, 0, false, false, ECHO_A};
+void IRAM_ATTR echoIsr(void *arg) {
+  Echo *e = (Echo *)arg;
+  uint32_t t = micros();
+  if (digitalRead(e->pin)) { if (!e->haveRise) { e->rise = t; e->haveRise = true; } }
+  else if (e->haveRise && !e->haveFall) { e->fall = t; e->haveFall = true; }
+}
+portMUX_TYPE trigMux = portMUX_INITIALIZER_UNLOCKED;
+
 // 한 번 재서 mm를 돌려준다. 응답 없음(또는 ECHO가 LOW로 안 돌아옴) -1. trigUs = 트리거 시각.
 // 메아리가 없으면 ECHO가 약 38ms HIGH로 남을 수 있어 LOW를 먼저 기다린다.
 int ping(char k, uint32_t maxMm, uint32_t &trigUs) {
   int trig = k == 'r' ? TRIG_R : TRIG_A, echo = k == 'r' ? ECHO_R : ECHO_A;
+  Echo &e = k == 'r' ? echoR : echoA;
   uint32_t w = millis();
   while (digitalRead(echo) == HIGH && millis() - w < 60) delayMicroseconds(100);
   trigUs = micros();
   if (digitalRead(echo) == HIGH) { lastPingMs = millis(); return -1; }
+  e.haveRise = e.haveFall = false;
   digitalWrite(trig, LOW); delayMicroseconds(2);
+  portENTER_CRITICAL(&trigMux);  // 10µs 펄스가 중간에 끊겨 길어지지 않게
   digitalWrite(trig, HIGH); delayMicroseconds(10);
   digitalWrite(trig, LOW);
+  portEXIT_CRITICAL(&trigMux);
   trigUs = micros();
   lastPingMs = millis();  // gap은 트리거 시각부터 센다
-  uint32_t timeoutUs = maxMm * 2000UL / 343 + 2500;  // 왕복 시간 + 메아리 시작 대기 여유 (ESP32 pulseIn은 이 대기도 제한에 포함)
-  uint32_t us = pulseIn(echo, HIGH, timeoutUs);
-  if (us == 0) return -1;
+  uint32_t timeoutUs = maxMm * 2000UL / 343 + 2500;  // 왕복 시간 + 메아리 시작 대기 여유 (상승·하강을 합친 대기 제한)
+  while (!e.haveFall) { if (micros() - trigUs > timeoutUs) return -1; delayMicroseconds(20); }
+  uint32_t us = e.fall - e.rise;
   int mm = (int)(us * 343UL / 2000UL);
   return mm > (int)maxMm ? -1 : mm;
 }
@@ -162,6 +178,7 @@ void sweepEnd() {
   if (mode == SWEEP) servoWrite(swAngle);
 }
 
+uint32_t badLines = 0;  // 깨진 줄을 버린 횟수(hello의 drop). 오류 줄로 PC를 멈추지 않는다
 void handle(const String &line) {
   OutLock _o;
   String cmd = str(line, "cmd");
@@ -169,7 +186,8 @@ void handle(const String &line) {
   if (cmd == "hello") {
     Serial.print("{\"t\":\"hello\",\"fw\":\""); Serial.print(FW);
     Serial.print("\",\"servo\":\""); Serial.print(useDxl ? "dxl" : "pwm");
-    Serial.println("\",\"k\":[\"r\",\"a\"]}");
+    Serial.print("\",\"drop\":"); Serial.print(badLines);  // 깨진 줄(cmd 없음·너무 김)을 버린 횟수
+    Serial.println(",\"k\":[\"r\",\"a\"]}");
   } else if (cmd == "sync") {
     Serial.print("{\"t\":\"sync\",\"pc\":"); Serial.print(rawNum(line, "pc"));
     Serial.print(",\"us\":"); Serial.print(micros()); Serial.println("}");
@@ -299,26 +317,35 @@ void handleBus(const String &line) {
   out += "\"}";
   OutLock _o; Serial.println(out);
 }
-// USB 수신 콜백(별도 태스크): bus·bx 줄은 여기서 바로 처리해 loop의 pulseIn 대기에 안 막히게 하고, 나머지는 loop로 넘긴다.
+// USB 수신(core 0 태스크): bus·bx 줄은 여기서 바로 처리해 loop(core 1)의 측정에 안 끼어들고, 나머지는 loop로 넘긴다.
+// 줄을 처리하는 동안(버스 대기 최대 8ms) 들어오는 바이트는 수신 버퍼가 받는다(4096, 921600bps로 약 44ms 분).
 String rxBuf;
+bool rxOver = false;
+void usbLine() {
+  String cmd = rxOver ? String("") : str(rxBuf, "cmd");
+  if (cmd == "bus" || cmd == "bx") handleBus(rxBuf);
+  else if (cmd.length() == 0) { if (rxBuf.length() > 0 || rxOver) badLines++; }  // 깨진 줄: 버린다(빈 줄은 세지 않는다)
+  else { String *s = new String(rxBuf); if (xQueueSend(cmdQ, &s, 0) != pdTRUE) { delete s; badLines++; } }
+  rxBuf = ""; rxOver = false;
+}
 void onUsbRx() {
   while (Serial.available()) {
     char c = Serial.read();
-    if (c == '\n') {
-      String cmd = str(rxBuf, "cmd");
-      if (cmd == "bus" || cmd == "bx") handleBus(rxBuf);
-      else { String *s = new String(rxBuf); if (xQueueSend(cmdQ, &s, 0) != pdTRUE) delete s; }
-      rxBuf = "";
-    } else if (c != '\r' && rxBuf.length() < 600) rxBuf += c;
+    if (c == '\n') usbLine();
+    else if (c != '\r') { if (rxBuf.length() < 600) rxBuf += c; else rxOver = true; }
   }
 }
+void usbRxTask(void *) { for (;;) { onUsbRx(); vTaskDelay(1); } }
 
 void setup() {
+  Serial.setRxBufferSize(4096);  // begin 앞에서만 바뀐다
   Serial.begin(921600);
   outMu = xSemaphoreCreateRecursiveMutex(); busMu = xSemaphoreCreateMutex(); cmdQ = xQueueCreate(16, sizeof(String *));
-  Serial.onReceive(onUsbRx);
   pinMode(TRIG_R, OUTPUT); pinMode(ECHO_R, INPUT);
   pinMode(TRIG_A, OUTPUT); pinMode(ECHO_A, INPUT);
+  attachInterruptArg(ECHO_R, echoIsr, &echoR, CHANGE);
+  attachInterruptArg(ECHO_A, echoIsr, &echoA, CHANGE);
+  xTaskCreatePinnedToCore(usbRxTask, "usbrx", 8192, nullptr, 2, nullptr, 0);  // loop는 core 1
   ledcAttach(SERVO_PIN, 50, 14);
   servoWrite(90);  // 대기 자세(정면)
 }

@@ -1,4 +1,4 @@
-"""결정 0067(H-2, REQ-079): 새 작업대 값과 배출 통 (arm-software-spec 11.3.5 "통 구역"). config/workspace.yaml 실물 배치로 본다."""
+"""결정 0067(H-2, REQ-079): 새 작업대 값과 배출 통 (arm-software-spec 11.3.5 "통 구역"). 2026-12-04에 실물 배출 구역은 평평한 사각형으로 바뀌었다(통 없음): 통 기능은 같은 자리·크기의 통 구역(BIN)을 직접 넣어 시험한다."""
 import math
 from dataclasses import replace
 from pathlib import Path
@@ -12,10 +12,11 @@ from so101_studio.arm.safety import Safety
 from so101_studio.arm.skills import Skills
 from so101_studio.core.config import load_robot, load_workspace
 from so101_studio.core.scene import BIN_WALL_T_MM, load_scene
-from so101_studio.core.types import DetectedObject
+from so101_studio.core.types import DetectedObject, MotionResult, ToolPose
 
-WS = load_workspace("config/workspace.yaml")
-BIN = WS.drop_zones["right"]
+FILE_WS = load_workspace("config/workspace.yaml")
+BIN = {"type": "bin", "x_mm": 355, "y_mm": 80, "w_mm": 110, "h_mm": 110, "wall_mm": 25}
+WS = replace(FILE_WS, drop_zones={"right": BIN})  # 통 시험용(config/workspace.yaml의 실물 구역은 평평한 사각형)
 
 
 def rig(cfg):
@@ -37,6 +38,32 @@ def test_new_table_values_and_bin_zone():
     assert math.hypot(BIN["x_mm"] - WS.base.x_mm, BIN["y_mm"] - WS.base.y_mm) == pytest.approx(153.8, abs=0.1)  # 결정 0077 5항
     (x, y, r), = WS.ignore_zones()  # 레이더 무시 원: 반 대각선 + 벽 + safety_margin_mm
     assert (x, y) == (355, 80) and r == pytest.approx(math.hypot(55, 55) + 25 + WS.safety_margin_mm)
+
+
+def test_default_drop_zone_is_a_flat_rectangle_without_bin_parts():
+    """2026-12-04 사용자: 배출 구역은 통이 아니라 평평한 바닥. 같은 자리·크기(355, 80, 110x110)의 사각형 칸이고 통 벽 장면 부품·무시 원의 벽 높이가 없다."""
+    z = FILE_WS.drop_zones["right"]
+    assert z == {"x_mm": 355, "y_mm": 80, "w_mm": 110, "h_mm": 110, "slot_mm": 75}
+    slots = FILE_WS.zone_slots("right")
+    assert len(slots) == 4 and all(0 <= x <= 425 and 0 <= y <= 375 for x, y in slots)  # 2x2칸 모두 판·집기 범위 안
+    assert slots == sorted(slots, key=lambda p: math.hypot(p[0] - FILE_WS.base.x_mm, p[1] - FILE_WS.base.y_mm))
+    (x, y, r), = FILE_WS.ignore_zones()
+    assert (x, y) == (355, 80) and r == pytest.approx(math.hypot(55, 55) + FILE_WS.safety_margin_mm)  # 벽 높이 없음
+    assert not [p for p in load_scene(ws=FILE_WS).parts if p.name.startswith("bin_")]
+
+
+def test_place_on_the_flat_zone_uses_the_normal_place_not_the_bin_drop():
+    cfg = load_robot("config/robot.yaml", gripper="single_jaw")
+    kin = Kinematics(cfg.urdf, FILE_WS.base, cfg.joint_limits_deg)
+    d = Recorder(cfg.poses["home"])
+    ctl = MotionController(d, kin, Safety(cfg.joint_limits_deg, FILE_WS, kin, z_floor_mm=cfg.tip_floor_mm, table_z_mm=cfg.table_z_mm), cfg.control_hz)
+    sk = Skills(ctl, kin, cfg, FILE_WS, speed_pct=100)
+    try:
+        sk._place_bin = lambda *a: pytest.fail("평평한 구역은 통 놓기(_place_bin)로 가지 않는다")
+        sk.place_at = lambda x, y: MotionResult("ok", 0.0, ToolPose(0, 0, 0, 0))
+        assert sk.place("right").status == "ok"
+    finally:
+        ctl.close()
 
 
 def test_slot_rectangle_drops_cells_off_the_table():

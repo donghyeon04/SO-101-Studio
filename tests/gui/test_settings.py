@@ -136,7 +136,7 @@ def test_workspace_text_keeps_comments_and_changes_values():
     assert data["robot_base_in_table"] == {"x_mm": 320, "y_mm": 60, "yaw_deg": 90}
     zone = data["drop_zones"]["right"]
     assert (zone["x_mm"], zone["y_mm"]) == (520, 170)  # 사각형 구역이면 w_mm·h_mm·slot_mm도 남는다(아래 시험)
-    assert (zone.get("type"), zone.get("wall_mm")) == ("bin", 25)  # 통 구역(결정 0067)은 type·벽 높이가 남는다
+    assert (zone["w_mm"], zone["h_mm"], zone["slot_mm"], "type" in zone) == (110, 110, 75, False)  # 평평한 사각형 구역(2026-12-04)은 크기·칸 간격이 남는다
     assert data["safety_margin_mm"] == 12
     assert data["reach_mm"] == {"min": 100, "max": 230}  # REQ-090: 새 받침의 집기 범위
 

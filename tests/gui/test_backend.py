@@ -188,3 +188,10 @@ def test_connection_busy_blocks_while_calibrating_or_linkwatch(backend):
             assert backend.connection_busy()
         finally:
             setattr(backend, flag, False)
+
+
+def test_forget_placed_clears_the_slot_memory_of_the_connected_arm(backend):
+    """판을 치운 뒤 '놓은 자리 비우기'(PR 734): 다음 실행이 시연 자리를 처음부터 쓴다."""
+    backend.arm.skills.placed.append((360.0, 80.0, 15.0))
+    assert backend.forget_placed() is None
+    assert backend.arm.skills.placed == []

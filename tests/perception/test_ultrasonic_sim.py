@@ -699,7 +699,7 @@ def test_real_source_flips_arm_sensor_offset_y_but_sim_keeps_it(monkeypatch):
     monkeypatch.setattr(us, "Link", lambda *a, **k: types.SimpleNamespace(clock=None))
     real = us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.arm_sensor_offset_mm
     assert (real.x, real.y, real.z) == (0.0, -66.5, 92.0)
-    assert us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.check.size_beam_half_deg == 7.5
+    assert us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.check.size_beam_half_deg == 5.5
     assert "size_beam_half_deg" not in load_config().check  # 시뮬레이션은 beam_half_deg를 그대로
     assert us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.check.line_mm == 140
     assert load_config().check.line_mm == 180

@@ -50,6 +50,10 @@ def build(backend, client_id: str) -> None:
     async def pause() -> None:
         backend.toggle_pause()
 
+    async def forget() -> None:  # 판에서 옮긴 물체를 치웠을 때: 다음 실행이 시연 자리를 처음부터 쓴다
+        reason = backend.forget_placed()
+        ui.notify(reason or "놓은 자리 기억을 지웠습니다", type="warning" if reason else "positive")
+
     async def estop() -> None:
         failed = await run.io_bound(backend.estop)
         ui.notify(failed or "비상 정지했습니다", type="negative", **({"timeout": 0, "close_button": "닫기"} if failed else {}))
@@ -75,6 +79,7 @@ def build(backend, client_id: str) -> None:
             step_button = ui.button("한 단계", on_click=controls.guard(step)).props("outline no-caps").classes("operator-button").mark("operator-step")
             pause_button = ui.button("일시정지", on_click=controls.guard(pause)).props("outline no-caps").classes("operator-button").mark("operator-pause")
             ui.button("정지", color="negative", on_click=lambda: run.io_bound(backend.stop_task)).props("outline no-caps").classes("operator-button").mark("operator-stop")
+            forget_button = ui.button("놓은 자리 비우기", on_click=controls.guard(forget)).props("flat no-caps").mark("operator-forget")
         view_only = ui.label("보기 전용: 조작은 조작권이 있는 화면에서 합니다").classes("operator-body").mark("operator-view-only")
 
     last: list = [None]
@@ -94,6 +99,7 @@ def build(backend, client_id: str) -> None:
         start_button.enabled = mine and idle and not running and not backend.move_lock()
         step_button.enabled = mine and (not running or backend.paused) and not backend.move_lock()
         pause_button.enabled = mine and running
+        forget_button.enabled = mine and not running
         pause_button.text = "계속" if backend.paused else "일시정지"
         source = SOURCE_TEXT.get(type(backend.perception_source).__name__, type(backend.perception_source).__name__)  # 작업 실행의 인식 소스(12.11)
         title.text = f"SO-101 · {'실물' if backend.real else '시뮬레이션'} · 인식: {source}"

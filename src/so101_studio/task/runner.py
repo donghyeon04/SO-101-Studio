@@ -6,6 +6,7 @@ import math
 import time
 from collections.abc import Callable
 
+from ..arm.skills import SAME_SPOT_MM
 from ..core.events import EventBus
 from ..core.types import DetectedObject, TaskEvent
 from ..perception.ultrasonic.demo_match import MIN_CHORD_MM, match_demo
@@ -23,7 +24,7 @@ class TaskRunner:
     def __init__(self, skills, source, ws, bus: EventBus | None = None, zone: str = "right", accept_no_object: bool = False, arm=None, demo=None):
         self.skills, self.source, self.ws, self.zone = skills, source, ws, zone
         self.demo = demo  # core.config.DemoObjects: 확인 기능이 있는 인식 방식에서만 CHECK 결과를 목록과 맞춘다(11.3.6, 결정 0090). None이면 지금 동작
-        self._used: set[str] = set()  # 이번 실행에서 놓기까지 ok인 시연 물체 id
+        self._used: set[str] = set()  # 놓기까지 ok인 시연 물체 id. 실행을 시작할 때 자리에 놓은 기억(skills.placed)이 있는 것으로 채운다
         self.arm = arm  # CHECK가 follow_path를 부를 ArmService. 확인 기능이 없는 인식 방식은 필요 없다
         self.accept_no_object = accept_no_object  # 물체 없이 동작만 보일 때(dry-run): 접촉이 없어도(no_object) 성공으로 보고 이어간다
         self.bus = bus or EventBus()
@@ -222,7 +223,11 @@ class TaskRunner:
         self._far: list[tuple[float, float]] = []  # 이번 실행에서 확정 위치가 집기 범위 밖이던 후보·확정 자리. 옮겨 놓은 물체를 다시 보려면 실행을 다시 시작한다
         self.source.connect()
         chk = hasattr(self.source, "start_check")
-        self._used = set()
+        self._used = {o["id"] for o in (self.demo.objects if self.demo else [])  # 같은 세션의 앞 실행이 놓은 물체가 있는 자리는 쓴 것으로(12-04 실물: A 자리에 두 번 놓음)
+                      if any(math.dist(p[:2], (o["slot"]["x_mm"], o["slot"]["y_mm"])) <= SAME_SPOT_MM for p in getattr(self.skills, "placed", []))}
+        if chk and self.demo and len(self._used) == len(self.demo.objects):  # 남은 자리가 없다: 팔을 움직이지 않고 끝낸다. 판을 치웠으면 ArmService.forget_placed()
+            self._emit("DONE", result="no_demo_match", reason="demo_slots_full")
+            return self._end("no_demo_match")
         if chk:
             self._begin_checkable()
         try:

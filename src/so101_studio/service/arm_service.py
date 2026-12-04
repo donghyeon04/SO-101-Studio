@@ -472,6 +472,11 @@ class ArmService:
         self.driver.set_torque(True)
         return True
 
+    def forget_placed(self) -> None:
+        """사람이 판에서 놓은 물체를 치웠을 때 부른다(GUI 작업 페이지 초기화). 작업 실행 중에는 부르지 않는다."""
+        self._log("forget_placed", {"count": len(self.skills.placed)})
+        self.skills.forget_placed()
+
     def set_speed(self, pct: float) -> None:
         self.speed = pct
         self.skills.speed = pct

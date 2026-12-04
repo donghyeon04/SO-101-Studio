@@ -972,6 +972,11 @@ class Skills:
             "actual_mid_rise_mm": round(float(((fb + mb) / 2 - (fa + ma) / 2)[2]), 2),
             "actual_s": round(seconds, 2)})
 
+    def forget_placed(self) -> None:
+        """놓은 물체 기억을 지운다(사람이 판에서 치웠을 때). 시연 자리도 다시 비어 있는 것으로 시작한다."""
+        for memory in (self.placed, self.placed_size, self.placed_height, self.placed_angle):
+            memory.clear()
+
     def place(self, zone: str) -> MotionResult:
         """배출 구역에 놓는다. 사각형 구역(`w_mm·h_mm·slot_mm`)이면 비어 있는 칸 가운데 로봇 원점에 가까운 칸부터, 내려가는 계획이 풀리는 첫 칸에 놓고(11.3.5),
         빈 칸이 없으면 움직이지 않고 stopped(drop_zone_full)로 멈춘다. 옛 점 형식(x_mm·y_mm만)은 그 한 점에 놓는다(이미 있으면 ARM-PLACE-SAME-SPOT 경고)."""

@@ -1169,6 +1169,18 @@ class Backend:
         else:
             self.studio.resume()
 
+    def forget_placed(self) -> str | None:
+        """판에서 놓은 물체를 치웠을 때: 시연 자리 기억을 지워 다음 실행이 빈 자리부터 쓰게 한다(PR 734). 못 하면 이유."""
+        if self.task_running():
+            return "작업 중에는 비울 수 없습니다"
+        arm = getattr(self, "arm", None)
+        if arm is None:
+            return "팔이 연결되어 있지 않습니다"
+        arm.forget_placed()
+        if self.scene:
+            self.scene.clear_placed()
+        return None
+
     def stop_task(self) -> None:
         self._cancel_check()  # A0·A1이 사람을 기다리는 중이면 푼다
         self.paused = False

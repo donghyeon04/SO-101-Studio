@@ -74,6 +74,38 @@ def test_failed_place_does_not_use_the_object_and_used_resets_each_run(monkeypat
     assert seen_used[1] == set()
 
 
+def test_next_run_keeps_slots_that_still_hold_a_placed_object_until_forgotten(monkeypatch):
+    """12-04 실물: 두 번째 실행이 쓴 자리를 잊어 두 번째 물체도 A 자리에 놓았다."""
+    seen_used = []
+    stub_match(monkeypatch, lambda res, objs, used, **kw: seen_used.append(set(used)) or ("B", 0.0))
+    sk = DemoSkills()
+    sk.placed = [(360.0, 80.0, 15.0)]  # 앞 실행이 A 자리에 놓았다
+    run(runner(StubSource([[cand(1, 200, 190)]]), skills=sk, demo=DEMO))
+    assert seen_used[0] == {"A"}
+    sk.placed = [(o["slot"]["x_mm"], o["slot"]["y_mm"], 15.0) for o in DEMO.objects]
+    tr = runner(StubSource([[cand(1, 200, 190)]]), skills=sk, demo=DEMO)
+    res, seen = run(tr)
+    assert res["end"] == "no_demo_match" and len(sk.picks) == 1 and "CHECK" not in [e.state for e in seen]  # 남은 자리 없음: 확인도 집기도 안 한다
+    sk.placed, n = [], len(seen_used)  # forget_placed 뒤
+    run(runner(StubSource([[cand(1, 200, 190)]]), skills=sk, demo=DEMO))
+    assert seen_used[n] == set()
+
+
+def test_forget_placed_clears_the_placed_memory(tmp_path):
+    from so101_studio.arm.sim_driver import SimDriver
+    from so101_studio.service.arm_service import ArmService
+
+    cfg = parallel_cfg(tmp_path)
+    svc = ArmService(SimDriver(cfg.poses["home"]), cfg, load_workspace(), log_root=str(tmp_path))
+    assert svc.connect()[0]
+    sk = svc.skills
+    sk.placed.append((360.0, 80.0, 15.0))
+    sk.placed_size[(360.0, 80.0)] = sk.placed_height[(360.0, 80.0)] = sk.placed_angle[(360.0, 80.0)] = 1.0
+    svc.forget_placed()
+    assert not (sk.placed or sk.placed_size or sk.placed_height or sk.placed_angle)
+    svc.disconnect()
+
+
 def test_never_matching_candidate_ends_instead_of_looping(monkeypatch):
     stub_match(monkeypatch, lambda *a, **kw: None)
     c = [cand(1, 200, 190)]

@@ -181,3 +181,33 @@ def find_candidates(vals: dict, base: Baseline, cfg, shift=None) -> tuple[list[C
         x, y = polar(cfg, ang, dist + r.range_offset_mm)
         cands.append(Candidate(x, y, ang, dist, sum(a["last"] - a["first"] + step for a in g) // step))
     return cands, arcs
+
+
+def find_shadows(per_angle: dict, vals: dict, base: Baseline, cfg, shift=None, arcs=()) -> list[dict]:
+    """그림자 호: 기준에 있던 메아리가 크게 길어졌거나 사라진 이웃 각도. 45°로 놓인 면은 소리를 옆으로 튕겨 앞면 메아리가 없다
+    (실물 12-04 152035: 기준 300~348이 559~566). per_angle = combine의 raw (빈 목록 = 팔로 지워 모름, None만 = 사라짐).
+    모르는 각도·불안정 각도에서 호를 끊고, 가까워진 호(arcs)에 붙은 호는 그 물체의 가장자리라 버린다. 거리는 알 수 없다."""
+    r = cfg.radar
+    rise = r.get("shadow_rise_mm")
+    if not rise:  # 없음·0 = 끔
+        return []
+    step, shift = r.sweep.step_deg, shift or {}
+
+    def lost(a):
+        b = base.d.get(a)
+        if b is None or b > r.shadow_base_max_mm or a in base.unstable or not per_angle.get(a):
+            return False
+        return vals.get(a) is None or vals[a] - b >= rise
+
+    runs = []
+    for a in sorted(vals):
+        if not lost(a):
+            continue
+        if runs and a - runs[-1][-1] == step:
+            runs[-1].append(a)
+        else:
+            runs.append([a])
+    return [{"first": g[0], "last": g[-1], "center": (g[0] + g[-1]) / 2 + statistics.mean(shift.get(a, 0.0) for a in g),
+             "d": statistics.median(base.d[a] for a in g)}
+            for g in runs if len(g) >= r.shadow_min_arc
+            and not any(g[0] - step <= c["last"] and c["first"] <= g[-1] + step for c in arcs)]

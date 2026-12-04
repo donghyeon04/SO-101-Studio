@@ -395,6 +395,18 @@ def test_plane_draws_rectangle_zone_and_its_slots():
     assert 'width="80" height="80"' in old and 'r="6"' not in old
 
 
+def test_plane_draws_demo_slots_with_long_axis_across_the_jaw():
+    """시연 목록 놓는 자리(결정 0090): 긴 축은 턱 축(yaw_deg)과 수직, 이름을 쓴다."""
+    from so101_studio.core.config import load_demo_objects
+    from so101_studio.core.frames import Pose2D
+    from so101_studio.gui.sensors.manual_view import plane_svg
+
+    slots = load_demo_objects().objects
+    svg = plane_svg({"x": 425, "y": 375}, [], {}, Pose2D(212.7, 21.7, 90), {"min": 90, "max": 250}, slots=slots)
+    assert 'rotate(-180.0)' in svg and 'rotate(-90.0)' in svg  # A(yaw 90)는 긴 축 x, C(yaw 0)는 긴 축 y
+    assert all(f'>{i}</text>' in svg for i in ("A", "B", "C"))
+
+
 def test_reset_button_puts_the_point_back_without_moving(backend):
     """3D 손잡이를 멀리 끌었을 때 [점 처음 자리로]가 입력칸을 기본 점으로 되돌린다. 팔은 움직이지 않는다."""
     from so101_studio.gui.pages.manual import DEFAULT_TARGET

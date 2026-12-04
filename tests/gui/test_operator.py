@@ -66,6 +66,15 @@ def test_object_lines_mark_placed_current_and_waiting():
     assert object_lines([], old_run, None, "SCAN", since=1.0) == [("a", "✓ 놓음")]  # 지난 실행의 z는 빼고, 물체마다 오는 PREPARE에는 끊기지 않는다
 
 
+def test_object_lines_show_demo_names():
+    """시연 목록(결정 0090): CHECK가 맞춘 이름을 후보 옆에 쓰고, 목록 id로 놓은 물체는 후보 줄을 지운다."""
+    objs = [DetectedObject(i, 0, 0, 0, 30, 30, 1.0, "ultrasonic") for i in ("P1", "P2", "P3")]
+    events = [TaskEvent(1.0, "CHECK", "P1", "ok", {"demo_id": "B"}), TaskEvent(2.0, "PLACE", "B", "ok"),
+              TaskEvent(3.0, "CHECK", "P2", "ok", {"demo_id": None, "demo_reason": "foreign"}),
+              TaskEvent(4.0, "CHECK", "P3", "ok", {"demo_id": "A"})]
+    assert object_lines(objs, events, "P3", "PICK") == [("B", "✓ 놓음"), ("P2 → foreign", "대기"), ("P3 → A", "집기 중")]
+
+
 def test_view_only_hides_buttons_and_stage_follows_task_state(clean):
     """조작권: 연결되면 받고, 다른 화면이 가지면 보기 전용(버튼 숨김, E-STOP은 보임), 비면 [조작권 받기]."""
     async def check(user):

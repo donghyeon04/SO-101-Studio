@@ -10,8 +10,14 @@ from ..backend import MOTION_TEXT, OBJECTS_LOCKED_TEXT
 from ..pages.common import HEIGHT_HINT, Controls, meta_number, nudge_pad
 
 
-def plane_svg(table_mm: dict, objects, zones: dict, base, reach_mm: dict, selected: str | None = None) -> str:
-    """위에서 본 작업대. SVG 좌표는 mm이고 y만 뒤집는다(작업대는 y가 위로 간다)."""
+def demo_slots(backend) -> list[dict]:
+    """시연 목록의 놓는 자리(결정 0090, 11.3.6). 목록을 안 쓰면 빈 목록."""
+    demo = backend.studio.task.demo
+    return demo.objects if demo else []
+
+
+def plane_svg(table_mm: dict, objects, zones: dict, base, reach_mm: dict, selected: str | None = None, slots=()) -> str:
+    """위에서 본 작업대. SVG 좌표는 mm이고 y만 뒤집는다(작업대는 y가 위로 간다). slots: 시연 목록 항목(놓는 자리와 이름)."""
     w, h = table_mm["x"], table_mm["y"]
     parts = [f'<rect x="0" y="0" width="{w}" height="{h}" fill="{theme.CARD}" stroke="{theme.CONTROL_BORDER}" stroke-width="2"/>']
     for x in range(10, int(w), 10):  # 판 시트(결정 0076)와 같은 10mm 가는 선, 50mm 굵은 선, 50mm마다 좌표 숫자
@@ -37,6 +43,14 @@ def plane_svg(table_mm: dict, objects, zones: dict, base, reach_mm: dict, select
         parts.append(f'<text x="{x - zw / 2}" y="{y - zh / 2 - 6}" font-size="16" fill="{theme.OK}">배출</text>')
         for i, (sx, sy) in enumerate(ws.zone_slots(name) or []):  # 팔이 놓는 칸(가까운 순 번호)
             parts.append(f'<circle cx="{sx}" cy="{h - sy}" r="6" fill="{theme.OK}"/><text x="{sx + 8}" y="{h - sy + 5}" font-size="13" fill="{theme.OK}">{i + 1}</text>')
+    for d in slots:  # 놓는 자리: 쥔 물체의 긴 축은 턱 축(yaw_deg)과 수직이다
+        sl = d["slot"]
+        x, y = sl["x_mm"], h - sl["y_mm"]
+        parts.append(
+            f'<g transform="translate({x:.1f} {y:.1f}) rotate({-(sl["yaw_deg"] + 90):.1f})">'
+            f'<rect x="{-d["length_mm"] / 2:.1f}" y="{-d["width_mm"] / 2:.1f}" width="{d["length_mm"]}" height="{d["width_mm"]}" fill="{theme.OK}" fill-opacity="0.12" stroke="{theme.OK}" stroke-dasharray="6 4"/></g>'
+            f'<text x="{x:.1f}" y="{y + 6:.1f}" text-anchor="middle" font-size="18" fill="{theme.OK}">{html.escape(str(d["id"]))}</text>'
+        )
     for o in objects:
         x, y = o.x_mm, h - o.y_mm
         color = theme.ACCENT if o.id == selected else theme.MUTED
@@ -60,7 +74,7 @@ def _plane(backend, on_mouse=None, selected=lambda: None, classes: str = "w-full
     ).classes(classes).mark("plane")
 
     def redraw() -> None:
-        image.content = plane_svg(table, backend.objects(), backend.arm.ws.drop_zones, backend.arm.ws.base, backend.arm.ws.reach_mm, selected())
+        image.content = plane_svg(table, backend.objects(), backend.arm.ws.drop_zones, backend.arm.ws.base, backend.arm.ws.reach_mm, selected(), demo_slots(backend))
 
     redraw()
     ui.timer(0.5, redraw)

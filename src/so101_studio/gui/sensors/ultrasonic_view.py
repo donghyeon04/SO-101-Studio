@@ -20,7 +20,7 @@ from ...perception.ultrasonic.model import Box, load_config
 from ...perception.ultrasonic.source import UltrasonicSource
 from .. import theme
 from ..pages.common import Controls
-from .manual_view import plane_svg
+from .manual_view import demo_slots, plane_svg
 
 TOPICS = ("us.sweep", "us.candidates", "us.check_path", "us.check_result", "us.sweep_progress", "us.check_estimate")  # 뒤 둘: gui-spec 12.11·8.9
 DEMO_SPEED = 3.0  # 가상 시간을 이만큼 빠르게 돌린다
@@ -439,7 +439,7 @@ def page(backend, client_id: str, actions) -> None:
         if key == seen["version"]:
             return
         seen["version"] = key
-        floor = plane_svg(table, [], ws.drop_zones, ws.base, ws.reach_mm)
+        floor = plane_svg(table, [], ws.drop_zones, ws.base, ws.reach_mm, slots=demo_slots(backend))
         h = table["y"]
         planes["us-final"].content = floor + final_svg(snap, h)
         planes["us-floor"].content = floor + radar_overlay(cfg, snap, h, cfg.check.hit_mm, ()) + floor_rays(cfg, snap, h)
@@ -468,7 +468,7 @@ def mini_view(backend) -> None:
         if (snap["version"], id(log)) == seen[0]:
             return
         seen[0] = (snap["version"], id(log))
-        image.content = plane_svg(table, [], ws.drop_zones, ws.base, ws.reach_mm) + radar_overlay(cfg, snap, table["y"], cfg.check.hit_mm)
+        image.content = plane_svg(table, [], ws.drop_zones, ws.base, ws.reach_mm, slots=demo_slots(backend)) + radar_overlay(cfg, snap, table["y"], cfg.check.hit_mm)
 
     redraw()
     ui.timer(0.5, redraw)

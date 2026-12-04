@@ -133,15 +133,18 @@ def corner_echo(ox, oy, az_deg, boxes, half_deg, factor, range_mm, prob, rng) ->
 
 
 def radar_echo(ox, oy, az_deg, boxes, discs, half_deg, max_mm, max_incidence_deg=None,
-               corner=None, rng=None) -> float | None:
+               corner=None, rng=None, occlude=False) -> float | None:
     """수평 빔의 첫 메아리 거리. 빔 안 7개 광선 중 가장 가까운 면(discs = 팔 링크 원).
-    corner = (반각 배율, 거리 mm, 확률)이면 모서리 반사도 낸다."""
+    corner = (반각 배율, 거리 mm, 확률)이면 모서리 반사도 낸다.
+    occlude: 비스듬해 메아리가 없는 면도 뒤를 가린다(소리를 옆으로 튕김, 45° 물체 그림자). 끔(기본)이면 그 광선은 뒤를 본다."""
     best = None
     for k in range(-3, 4):
         az = az_deg + half_deg * k / 3
-        for d in [ray_box(b, ox, oy, az, max_incidence_deg) for b in boxes] + [ray_disc(cx, cy, r, ox, oy, az) for cx, cy, r in discs]:
-            if d is not None and (best is None or d < best):
-                best = d
+        hits = [(d, ray_box(b, ox, oy, az, max_incidence_deg) is None) for b in boxes if (d := ray_box(b, ox, oy, az)) is not None]
+        hits += [(d, False) for cx, cy, r in discs if (d := ray_disc(cx, cy, r, ox, oy, az)) is not None]
+        d, silent = min((h for h in hits if occlude or not h[1]), default=(None, True))
+        if not silent and (best is None or d < best):
+            best = d
     if corner is not None:
         c = corner_echo(ox, oy, az_deg, boxes, half_deg, *corner, rng)
         if c is not None and (best is None or c < best):

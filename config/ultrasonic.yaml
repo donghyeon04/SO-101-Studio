@@ -17,6 +17,10 @@ radar:
   split_mm: 25
   merge_mm: 110
   range_offset_mm: 15
+  shadow_rise_mm: 150     # 그림자 후보(RESCAN에서 가까워진 후보가 없을 때): 기준에 있던 메아리가 이만큼 이상 길어지거나 사라진 각도. 45° 면은 소리를 옆으로 튕긴다(12-04 실물 152035: 300~348 → 559~566). 0이면 끔
+  shadow_base_max_mm: 350 # 기준 메아리가 이보다 먼 각도는 보지 않는다(먼 메아리는 빈 판에서도 들쭉날쭉)
+  shadow_min_arc: 3       # 이웃 각도 수
+  shadow_dist_mm: 175     # 후보를 두는 거리(송수신기 앞면에서). 실제 거리는 CHECK가 찾는다
   prefetch_sweeps: 3      # 결정 0084 뒤 60ms 재실행(ultrasonic-spec 4절): 4바퀴는 놓는 시간(5초)보다 길어 비관 인식 평균이 105초, 3바퀴는 95초. 실물 놓는 시간이 9.8초 이상이면 4
   empty_extra_sweeps: 3   # 첫 1~2바퀴에 후보가 없으면 이만큼 더 돌려 합쳐 다시 판단
   rescan_home: true       # 후보가 없으면 레이더 시야를 가리지 않는 대기 자세로 옮겨 prefetch_sweeps바퀴 다시 본다(RESCAN, 연달아 두 번은 안 함)

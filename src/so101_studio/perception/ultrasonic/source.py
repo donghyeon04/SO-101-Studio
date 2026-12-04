@@ -42,6 +42,7 @@ class UltrasonicSource:
         self._rejected: list[tuple[float, float]] = []  # 이번 사이클에 다시 고르지 않을 자리
         self._fails: list[list] = []  # [x, y, 못 간 횟수]: 못 가서 못 잰 후보는 두 번째에 뺀다(6절)
         self._fail_count = 0  # 이번 작업 실행의 확인 실패(물체 없음·못 감) 횟수
+        self.shadows: dict[str, dict] = {}  # id -> 그림자 호(find_shadows): 거리를 모르는 후보
         self._n = 0
         self.record_dir = record_dir  # 있으면 scans/NNN.json·checks/NNN.json을 남긴다(8.4, 정답 쌍은 truth.py)
         self.saved: list[str] = []  # record_dir 기준 상대 경로, 남긴 순서
@@ -114,6 +115,8 @@ class UltrasonicSource:
         self._prefetching = False
         self._run_passes(self.cfg.radar.prefetch_sweeps)
         objs, raw = self._candidates()
+        if not objs:  # RESCAN에서만: 팔이 기준값을 잴 때와 같은 대기 자세라 기준 메아리가 팔 때문에 달라지지 않는다
+            objs = self._shadow_candidates(raw)
         if self.bus:
             self.bus.publish("us.candidates", {**self._candidates_event(objs, raw), "rescan": True})
         self._record_scan("rescan", objs, raw)
@@ -129,7 +132,7 @@ class UltrasonicSource:
         """us.candidates(8.9절): 후보마다 search_r_mm(첫 십자 직선이 닿는 반경 = line_mm/2), values = {각도: 합친 거리}(없으면 None)."""
         r = self.cfg.check.line_mm / 2
         vals = raw.get("values")
-        return {"objects": [{**dataclasses.asdict(o), "search_r_mm": r} for o in objs], "arcs": raw["arcs"],
+        return {"objects": [{**dataclasses.asdict(o), "search_r_mm": r, **({"shadow": True} if o.id in self.shadows else {})} for o in objs], "arcs": raw["arcs"],
                 "masked": raw["masked"], "values": dict(vals) if vals is not None else None}
 
     @property
@@ -152,6 +155,24 @@ class UltrasonicSource:
                                        min(0.3, 0.1 + 0.05 * c.arc_len), "ultrasonic"))
         raw.update(arcs=arcs, passes=len(self._passes), values=vals)
         return objs, raw
+
+    def _shadow_candidates(self, raw) -> list[DetectedObject]:
+        """그림자 호(radar.find_shadows)를 거리를 모르는 후보로: 그 방향 선 위 shadow_dist_mm에 두고 CHECK가 훑어 찾는다."""
+        r, objs = self.cfg.radar, []
+        for g in radar.find_shadows(raw["per_angle"], raw["values"], self.baseline, self.cfg, raw.get("shift"), raw["arcs"]):
+            x, y = radar.polar(self.cfg, g["center"], r.shadow_dist_mm)
+            if any(math.hypot(x - rx, y - ry) <= r.merge_mm / 2 for rx, ry in self._rejected):
+                continue
+            # shortcut: 방향 선이 기준 거리 안에서 배출 구역을 지나면 버린다(놓인 물체의 그림자). 그 방향의 앞쪽 45° 물체도 함께 놓친다
+            ray = [radar.polar(self.cfg, g["center"], d) for d in range(0, int(g["d"]) + 1, 10)]
+            if any(math.hypot(px - zx, py - zy) <= zr for px, py in [*ray, (x, y)] for zx, zy, zr in self.ignore_zones):
+                continue
+            self._n += 1
+            obj = DetectedObject(f"us-{self._n}", x, y, None, 0.0, 0.0, 0.1, "ultrasonic")
+            self.shadows[obj.id] = g
+            objs.append(obj)
+        raw["shadows"] = [{**self.shadows[o.id], "id": o.id} for o in objs]
+        return objs
 
     def notify_picked(self, object_id: str) -> None:
         pass  # 레이더가 매번 새로 보므로 따로 뺄 것이 없다

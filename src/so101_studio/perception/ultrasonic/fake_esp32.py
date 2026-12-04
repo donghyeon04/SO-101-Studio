@@ -27,7 +27,8 @@ class FakeESP32:
                  seed: int = 0, noise_mm: float = 2.0, noise_pct: float = 0.003, dropout: float = 0.03,
                  boot_offset_us: int = 5_000_000, wrist_beam_half_deg: float | None = None,
                  max_incidence_deg: float | None = None, servo_lag_deg: float = 0.0, corner=None,
-                 ignore_first_writes: int = 0, servo: str = "pwm", ang_noise_deg: float = 0.1):
+                 ignore_first_writes: int = 0, servo: str = "pwm", ang_noise_deg: float = 0.1, occlude: bool = False):
+        self.occlude = occlude  # 레이더: 비스듬한 면이 뒤를 가린다(radar_echo)
         self.servo, self.ang_noise_deg = servo, ang_noise_deg  # "dxl"이면 샘플 r에 읽은 실제 각도 ang를 싣는다(7절)
         self._ignore_writes = ignore_first_writes  # 부팅 중이라 처음 몇 줄은 못 받는다(포트를 열면 ESP32가 리셋되는 경우)
         # 센서 모델(8.5절): 거리 잡음 = noise_mm + noise_pct x 거리, 응답 없음 dropout, 손목 센서 빔 반각, 레이더 면 반사 허용각,
@@ -189,6 +190,6 @@ class FakeESP32:
             az = r.heading_deg + (angle - 90 - direction * self.servo_lag_deg)
             f = math.radians(az)  # 빔은 서보 축이 아니라 송수신기 앞면에서 나간다. 거리도 앞면에서
             return radar_echo(r.station_mm.x + r.face_offset_mm * math.cos(f), r.station_mm.y + r.face_offset_mm * math.sin(f), az, self.boxes, discs, half, 1e9, self.max_incidence_deg,
-                              self.corner, self.rng)
+                              self.corner, self.rng, self.occlude)
         pose = self.arm_sensor_fn(t) if self.arm_sensor_fn else None
         return None if pose is None else arm_echo(*pose, self.boxes, self.wrist_beam_half_deg or half)

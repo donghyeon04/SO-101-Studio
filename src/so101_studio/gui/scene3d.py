@@ -16,6 +16,7 @@ import yourdfpy
 from viser.extras import ViserUrdf
 
 from ..arm.kinematics import ARM_JOINTS, PAN_AXIS_X_MM, VALUE_TO_Q
+from ..core.config import load_demo_objects
 from ..core.frames import robot_to_table
 from . import theme
 from .mat import draw as draw_mat
@@ -257,6 +258,11 @@ class Scene3D:
         )
         zones = [scene.add_box(f"/zones/{name}", color=theme.rgb(theme.OK), dimensions=(zone.get("w_mm", 80) / 1000, zone.get("h_mm", 80) / 1000, 0.001), opacity=0.35,
                                position=(zone["x_mm"] / 1000, zone["y_mm"] / 1000, 0.001)) for name, zone in ws.drop_zones.items()]
+        for d in (demo.objects if (demo := load_demo_objects()) else []):  # 시연 물체 놓는 자리(결정 0090): 긴 축은 턱 축(yaw_deg)과 수직
+            sl, pos = d["slot"], (d["slot"]["x_mm"] / 1000, d["slot"]["y_mm"] / 1000, 0.0015)
+            zones.append(scene.add_box(f"/zones/demo-{d['id']}", color=theme.rgb(theme.OK), dimensions=(d["length_mm"] / 1000, d["width_mm"] / 1000, 0.001),
+                                       opacity=0.25, position=pos, wxyz=_yaw(sl["yaw_deg"] + 90)))
+            zones.append(scene.add_label(f"/zones/demo-{d['id']}-label", str(d["id"]), position=(pos[0], pos[1], 0.02)))
         base = ws.base
         axes_robot = scene.add_frame("/axes/robot", axes_length=0.06, axes_radius=0.002,
                                      position=(base.x_mm / 1000, base.y_mm / 1000, 0.001), wxyz=_yaw(base.yaw_deg))

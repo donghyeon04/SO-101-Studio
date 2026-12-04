@@ -224,7 +224,8 @@ def test_saved_workspace_is_redrawn_without_restart(backend3d):
         table = scene._layer_nodes["table"][0]
         assert tuple(table.dimensions[:2]) == pytest.approx((0.7, 0.45))
         assert scene._real_root.position[1] == pytest.approx(before[1] + 0.011) and scene._preview_root.position[1] == pytest.approx(before[1] + 0.011)
-        assert [z.name for z in scene._layer_nodes["zones"]] == ["/zones/left"]
+        assert [z.name for z in scene._layer_nodes["zones"] if "/demo-" not in z.name] == ["/zones/left"]  # 시연 놓는 자리(결정 0090)는 따로 남는다
+        assert {"/zones/demo-A", "/zones/demo-B", "/zones/demo-C"} <= {z.name for z in scene._layer_nodes["zones"]}
     finally:
         scene.set_workspace(ws)
     assert tuple(scene._real_root.position) == pytest.approx(before)

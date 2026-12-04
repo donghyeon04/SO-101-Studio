@@ -17,14 +17,19 @@ SOURCE_TEXT = {"ManualSource": "수동 입력", "UltrasonicSource": "초음파",
 
 
 def object_lines(objects, events, chosen: str | None, task_state: str, since: float = 0.0) -> list[tuple[str, str]]:
-    """(물체 id, 상태 글자). 놓은 물체는 이번 실행(since 뒤)의 작업 이벤트에서, 지금 고른 물체는 작업 상태에서 읽는다.
+    """(물체 이름, 상태 글자). 시연 목록을 쓰면 이름은 "후보 id → A|B|C|foreign|already_moved|one_chord". 놓은 물체는 이번 실행(since 뒤)의 작업 이벤트에서, 지금 고른 물체는 작업 상태에서 읽는다.
     실행 경계는 시작 시각이다. 수동 입력은 물체마다 PREPARE를 다시 거쳐 PREPARE로는 나눌 수 없다."""
     placed = {e.object_id for e in events if e.t >= since and e.state == "PLACE" and e.result == "ok" and e.object_id}
+    # 시연 목록(결정 0090): CHECK ok가 후보를 A·B·C로 맞추거나(demo_id) 건너뛴 이유(demo_reason)를 준다. 맞춘 뒤 PICK·PLACE는 목록 id로 나간다
+    demo = {e.object_id: e.detail["demo_id"] or e.detail.get("demo_reason") for e in events
+            if e.t >= since and e.state == "CHECK" and "demo_id" in e.detail}
     out = [(oid, "✓ 놓음") for oid in sorted(placed)]
     for o in objects:
-        if o.id in placed:
+        name = demo.get(o.id)
+        if o.id in placed or name in placed:
             continue
-        out.append((o.id, f"{TASK_TEXT.get(task_state, task_state)} 중" if o.id == chosen else "대기"))
+        label = f"{o.id} → {name}" if name else o.id
+        out.append((label, f"{TASK_TEXT.get(task_state, task_state)} 중" if o.id == chosen else "대기"))
     return out
 
 

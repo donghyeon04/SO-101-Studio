@@ -14,12 +14,12 @@ BASE = [354.25, 327, 318.25, 315, 313.5, 304.5, 301.25, 299.25, 300.5, 299.75, 3
 UNSTABLE = {14, 18, 22, 50, 58, 62, 118, 130, 134}
 
 
-def shadows(values, masked=(), arcs=()):
+def shadows(values, masked=(), arcs=(), raw=None):
     cfg = load_config()
     base = radar.Baseline(dict(zip(ANGLES, BASE)), UNSTABLE)
     vals = dict(zip(ANGLES, values))
     per = {a: ([] if v is None and a in masked else [v]) for a, v in vals.items()}
-    return [(g["first"], g["last"]) for g in radar.find_shadows(per, vals, base, cfg, None, arcs)]
+    return [(g["first"], g["last"]) for g in radar.find_shadows(per, vals, base, cfg, None, arcs, raw)]
 
 
 EMPTY = [355, 327, 325, 322, 318, 315, _, _, _, _, 319, 315, 324, 346, 410]
@@ -41,6 +41,15 @@ def test_vanished_echo_counts_but_masked_and_short_runs_do_not():
     assert shadows(gone, {70}) == []  # 지워서 모르는 각도는 호를 끊는다
     assert shadows([355, _, _, 315, 318, 315, 301, 299, 300, 300, 305, 307, 320, 346, 410]) == [(66, 70)]  # 2개(shadow_min_arc 2, 12-04 demo 161431)
     assert shadows([355, _, 325, 315, 318, 315, 301, 299, 300, 300, 305, 307, 320, 346, 410]) == []  # 1개
+
+
+def test_masked_angles_are_judged_by_raw_wheels():
+    """팔 반사가 기준과 같은 거리(86~98°)라 지워진 각도: 지우기 전 값이 기준대로면 모름(빈 판), 길어지거나 사라졌으면 그림자."""
+    base = dict(zip(ANGLES, BASE))
+    assert shadows(EMPTY, {86, 90, 94, 98}, raw={a: [base[a] + 5] for a in (86, 90, 94, 98)}) == []
+    assert shadows(TILTED, MASKED, raw={a: [562, None] for a in (90, 94, 98)}) == [(66, 98)]  # 중앙값 562
+    assert shadows(TILTED, MASKED, raw={a: [None, None] for a in (90, 94, 98)}) == [(66, 98)]  # 사라짐
+    assert shadows(TILTED, MASKED, raw={a: [base[a], None] for a in (90, 94, 98)}) == [(66, 86)]  # 바퀴 일부만 사라지면 기준 값이 이긴다
 
 
 def test_shadow_next_to_dip_arc_is_dropped():

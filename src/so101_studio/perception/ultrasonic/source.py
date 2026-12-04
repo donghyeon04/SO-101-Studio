@@ -159,7 +159,7 @@ class UltrasonicSource:
     def _shadow_candidates(self, raw) -> list[DetectedObject]:
         """그림자 호(radar.find_shadows)를 거리를 모르는 후보로: 그 방향 선 위 shadow_dist_mm에 두고 CHECK가 훑어 찾는다."""
         r, objs = self.cfg.radar, []
-        for g in radar.find_shadows(raw["per_angle"], raw["values"], self.baseline, self.cfg, raw.get("shift"), raw["arcs"]):
+        for g in radar.find_shadows(raw["per_angle"], raw["values"], self.baseline, self.cfg, raw.get("shift"), raw["arcs"], raw["per_raw"]):
             x, y = radar.polar(self.cfg, g["center"], r.shadow_dist_mm)
             if any(math.hypot(x - rx, y - ry) <= r.merge_mm / 2 for rx, ry in self._rejected):
                 continue

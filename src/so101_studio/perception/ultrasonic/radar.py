@@ -112,10 +112,13 @@ def combine(passes: list[Pass], links_fn, cfg, base: Baseline | None = None) -> 
     """각도별 중앙값(응답 없음·지운 측정은 빼고 센다). 값이 없으면 None. raw = 각도별 바퀴 값, 지운 각도.
     base가 방향별 값을 가졌으면 먼저 각 바퀴 값에서 그 방향의 어긋남(base_dir - base)을 뺀다(spec 5절 2)."""
     per: dict = {}
+    per_raw: dict = {}  # 지우기 전 바퀴 값: 그림자 판정(find_shadows)이 지운 각도에서도 길어짐·사라짐을 본다
     masked_all: set = set()
     for p in passes:
         kept, masked = mask_arm(p.meas, links_fn, cfg, p.shift)
         masked_all |= masked
+        for _, a, d in p.meas:
+            per_raw.setdefault(a, []).append(d if d is None or base is None else d - base.offset(p.dir, a))
         for _, a, d in kept:
             per.setdefault(a, []).append(d if d is None or base is None else d - base.offset(p.dir, a))
         for a in masked:
@@ -129,7 +132,7 @@ def combine(passes: list[Pass], links_fn, cfg, base: Baseline | None = None) -> 
         for a, o in (p.shift or {}).items():
             offs.setdefault(a, []).append(o)
     shift = {a: statistics.median(v) for a, v in offs.items()}
-    return out, {"per_angle": {a: v for a, v in per.items()}, "masked": sorted(masked_all), "shift": shift}
+    return out, {"per_angle": {a: v for a, v in per.items()}, "per_raw": per_raw, "masked": sorted(masked_all), "shift": shift}
 
 
 def find_candidates(vals: dict, base: Baseline, cfg, shift=None) -> tuple[list[Candidate], list]:
@@ -183,10 +186,11 @@ def find_candidates(vals: dict, base: Baseline, cfg, shift=None) -> tuple[list[C
     return cands, arcs
 
 
-def find_shadows(per_angle: dict, vals: dict, base: Baseline, cfg, shift=None, arcs=()) -> list[dict]:
+def find_shadows(per_angle: dict, vals: dict, base: Baseline, cfg, shift=None, arcs=(), per_raw=None) -> list[dict]:
     """그림자 호: 기준에 있던 메아리가 크게 길어졌거나 사라진 이웃 각도. 45°로 놓인 면은 소리를 옆으로 튕겨 앞면 메아리가 없다
     (실물 12-04 152035: 기준 300~348이 559~566). per_angle = combine의 raw (빈 목록 = 팔로 지워 모름, None만 = 사라짐).
-    모르는 각도·불안정 각도에서 호를 끊고, 가까워진 호(arcs)에 붙은 호는 그 물체의 가장자리라 버린다. 거리는 알 수 없다."""
+    팔로 지운 각도(per_angle 빈 목록)는 지우기 전 바퀴 값(per_raw)의 중앙값으로 본다: RESCAN은 기준값을 잴 때와 같은 자세라 팔 반사가 기준과 같고(빈 판),
+    물체가 앞을 막으면 그 반사가 사라지거나 길어진다. 불안정 각도에서 호를 끊고, 가까워진 호(arcs)에 붙은 호는 그 물체의 가장자리라 버린다. 거리는 알 수 없다."""
     r = cfg.radar
     rise = r.get("shadow_rise_mm")
     if not rise:  # 없음·0 = 끔
@@ -195,9 +199,11 @@ def find_shadows(per_angle: dict, vals: dict, base: Baseline, cfg, shift=None, a
 
     def lost(a):
         b = base.d.get(a)
-        if b is None or b > r.shadow_base_max_mm or a in base.unstable or not per_angle.get(a):
+        lst = per_angle.get(a) or (per_raw or {}).get(a)
+        if b is None or b > r.shadow_base_max_mm or a in base.unstable or not lst:
             return False
-        return vals.get(a) is None or vals[a] - b >= rise
+        found = [x for x in lst if x is not None]
+        return not found or statistics.median(found) - b >= rise
 
     runs = []
     for a in sorted(vals):

@@ -9,6 +9,7 @@ import numpy as np
 from ..core import frames
 from ..core.types import DetectedObject, JointState, MotionResult, ToolPose
 from . import approach
+from .fault_text import describe
 from .gripper import make_gripper
 from .kinematics import VALUE_TO_Q
 from .trajectory import cfg_move_j, cfg_move_l
@@ -978,7 +979,7 @@ class Skills:
             memory.clear()
 
     def place(self, zone: str) -> MotionResult:
-        """배출 구역에 놓는다. 사각형 구역(`w_mm·h_mm·slot_mm`)이면 비어 있는 칸 가운데 로봇 원점에 가까운 칸부터, 내려가는 계획이 풀리는 첫 칸에 놓고(11.3.5),
+        """배출 구역에 놓는다. 사각형 구역(`w_mm·h_mm·slot_mm`)이면 비어 있는 칸 가운데 로봇 원점에 가까운 칸부터, 내려가는 계획이 풀리고 안전 검사를 넘는 첫 칸에 놓고(11.3.5),
         빈 칸이 없으면 움직이지 않고 stopped(drop_zone_full)로 멈춘다. 옛 점 형식(x_mm·y_mm만)은 그 한 점에 놓는다(이미 있으면 ARM-PLACE-SAME-SPOT 경고)."""
         z = self.ws.drop_zones[zone]
         if z.get("type") == "bin":
@@ -1002,7 +1003,7 @@ class Skills:
         for x, y in free:
             r = self.place_at(x, y)
             released = self.grip is None  # 벌림을 시작한 뒤에는 다른 칸으로 바꾸지 않는다
-            if r.status == "ok" or released or not (r.status == "ik_fail" or (r.status == "stopped" and (r.reason or "").startswith("low_hover"))):
+            if r.status == "ok" or released or not (r.status in ("ik_fail", "out_of_bounds") or (r.status == "stopped" and (r.reason or "").startswith("low_hover"))):  # out_of_bounds: 그 칸 자세가 안전 검사(손–몸 자기 접촉 등)에 걸렸다
                 return r
         return r
 
@@ -1321,7 +1322,11 @@ class Skills:
         q_hover, down, self._place_ctx["hover_mm"] = plan
         if (want := self._carry_lift() - self.cfg.place_drop_mm) > self._place_ctx["hover_mm"] + 1e-9 and self._carry_lift() > self.cfg.approach_height_mm:
             self.ctl._emit("carry_low", "WARN", "ARM-CARRY-LOW", {"wanted_hover_mm": want, "hover_mm": self._place_ctx["hover_mm"]})
-        r = self._run([self._joint_move(q_hover), down])
+        move = self._joint_move(q_hover)
+        if why := self.ctl.safety.check_path(move) or self.ctl.safety.check_path(down):  # 하강까지 먼저 본다: 호버까지 간 뒤 거부되면 물체를 든 채 칸마다 헤맨다.
+            self.ctl._emit("out_of_bounds", "WARN", "ARM-OUT-OF-BOUNDS", {"reason": why, "text": describe(why), "place": [x_mm, y_mm]})
+            return replace(fail, status="out_of_bounds", reason=why)
+        r = self._run([move, down])
         if r.status != "ok":
             return r
         drop = self._dropped(grip)  # 쥠 다시 확인(6.6): 예압 고정을 풀기 전에 본다

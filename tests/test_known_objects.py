@@ -80,6 +80,46 @@ def test_drop_slot_next_to_a_remaining_object_is_tried_last():
     assert tried == [(442.5, 112.5)]
 
 
+def test_slot_refused_by_the_safety_check_moves_on_to_the_next_slot():
+    """12-04 시뮬 manual: 가장 가까운 칸(반경 100mm)은 손이 어깨에 닿아 out_of_bounds인데 다음 칸을 보지 않고 FAULT였다."""
+    from so101_studio.arm.skills import Skills
+    from so101_studio.core.config import load_workspace
+    from so101_studio.core.types import MotionResult, ToolPose
+    ws, tried = load_workspace("tests/workspace_600x400.yaml"), []
+
+    def place_at(x, y):
+        tried.append((x, y))
+        status = "out_of_bounds" if len(tried) == 1 else "ok"
+        return MotionResult(status, 0.0, ToolPose(0, 0, 0, 0), reason="self:gripper_link-shoulder_link" if len(tried) == 1 else None)
+
+    fake = SimpleNamespace(ws=ws, placed=[], placed_size={}, placed_angle={}, known_objects=[], grip={"obj_w": 40.0, "obj_l": 40.0}, place_at=place_at, ctl=None, _place_yaw=lambda *_: 0.0)
+    fake._fits = lambda p: Skills._fits(fake, p)
+    assert Skills.place(fake, "right").status == "ok" and len(tried) == 2 and tried[0] != tried[1]
+
+
+@pytest.mark.slow
+def test_place_next_to_the_shoulder_is_refused_without_moving_and_the_zone_still_places(tmp_path):
+    """12-04 시뮬 manual: (310, 45) 놓기는 손–어깨 자기 접촉이다. 호버로 가기 전에 거부하고, 배출 구역 놓기는 다음 칸에 놓는다."""
+    from so101_studio.arm.sim_driver import SimDriver
+    from so101_studio.core.config import load_robot, load_workspace
+    from so101_studio.perception.manual import ManualSource
+    from so101_studio.service.arm_service import ArmService
+
+    (tmp_path / "l.yaml").write_text("{}", encoding="utf-8")
+    cfg, ws = load_robot("config/robot.yaml", local_path=tmp_path / "l.yaml"), load_workspace("config/workspace.yaml")
+    svc = ArmService(SimDriver(cfg.poses["home"], object_grip=True), cfg, ws, speed_pct=100, log_root=str(tmp_path))
+    assert svc.connect()[0]
+    try:
+        obj = ManualSource().scan().objects[0]
+        assert svc.skills.pick(obj, svc.skills.place_targets(zone="right")).status == "ok"
+        before = svc.driver.read_joints()
+        r = svc.skills.place_at(310.0, 45.0)
+        assert r.status == "out_of_bounds" and r.reason.startswith("self:") and svc.driver.read_joints() == before
+        assert svc.skills.place("right").status == "ok"
+    finally:
+        svc.disconnect()
+
+
 def test_carry_lift_clears_the_tallest_remaining_object():
     from so101_studio.arm.skills import Skills
     fake = SimpleNamespace(cfg=SimpleNamespace(approach_height_mm=40.0), known_objects=[], known_height={}, placed=[], placed_height={})

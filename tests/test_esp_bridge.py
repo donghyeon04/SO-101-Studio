@@ -126,12 +126,14 @@ def test_relay_waits_longer_than_direct_wiring_for_a_slow_reply(drv):
     assert bus.read("Present_Voltage", "gripper", normalize=False) == 0
 
 
-def test_a_lost_read_reply_is_retried_once_and_a_second_loss_still_fails(drv):
-    """읽기는 한 번 더 시도한다. 두 번 연속 잃으면 그대로 실패(그 뒤 0.5초 기준은 모터 컨트롤러 몫)."""
+def test_a_lost_read_reply_is_retried_twice_and_a_third_loss_still_fails(drv):
+    """읽기는 두 번 더 시도한다(12-04 실물: 응답 유실 90/2000으로 1번 재시도가 모자랐다). 응답을 연속 2개 버려도 성공, 3개면 그대로 실패(그 뒤 0.5초 기준은 모터 컨트롤러 몫)."""
     bus = drv._robot.bus
     fake(drv).drop_replies = 1
     assert bus.sync_read("Present_Position", normalize=False)["gripper"] == 2048
     fake(drv).drop_replies = 2
+    assert bus.sync_read("Present_Position", normalize=False)["gripper"] == 2048
+    fake(drv).drop_replies = 3
     with pytest.raises(ConnectionError, match="no status packet"):
         bus.sync_read("Present_Position", normalize=False)
     assert bus.sync_read("Present_Position", normalize=False)  # 다음 읽기는 다시 된다

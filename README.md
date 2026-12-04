@@ -6,7 +6,7 @@
 
 *Pick-and-place for the SO-101 arm using two low-cost ultrasonic sensors instead of a camera — web GUI, kinematic and MuJoCo physics simulators, ACT imitation learning. Windows, Python 3.12. Docs in Korean.*
 
-![status](https://img.shields.io/badge/status-v0.11%20(실물%20시연)-yellowgreen)
+![status](https://img.shields.io/badge/status-v0.12%20(실물%20시연)-yellowgreen)
 ![python](https://img.shields.io/badge/python-3.12-blue)
 ![platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT-green)
@@ -15,7 +15,7 @@
 
 </div>
 
-> **지금 상태 (2026-12-04, v0.11)**: 실물 팔과 실물 초음파로 물체를 찾아 집어 옮긴다. 12-04 하루 실물 집기·놓기 18회 성공. 레이더 정면 쪽(작업대 x 165~230, y 175~210)에 판과 직각으로 놓은 물체는 잘 찾고, 시연 물체 목록(`config/demo_objects.yaml`)과 맞춰 정해진 자리 A·B·C에 놓는다. 45°로 비스듬히 놓은 물체는 "그림자 후보"로 찾는 기능을 넣었지만 실물에서는 아직 못 찾는 경우가 많다(실험 중). 시연 방법은 [9.1 실물 시연 배치](#91-실물-시연-배치).
+> **지금 상태 (2026-12-04, v0.12)**: 실물 팔과 실물 초음파로 물체를 찾아 집어 옮긴다. 12-04 하루 실물 집기·놓기 18회 성공. 레이더 정면 쪽(작업대 x 165~230, y 175~210)에 판과 직각으로 놓은 물체는 잘 찾고, 시연 물체 목록(`config/demo_objects.yaml`)과 맞춰 정해진 자리 A·B·C에 놓는다. 45°로 비스듬히 놓은 물체는 "그림자 후보"로 찾는 기능을 넣었지만 실물에서는 아직 못 찾는 경우가 많다(실험 중). 시연 방법은 [9.1 실물 시연 배치](#91-실물-시연-배치).
 
 ## 목차
 1. [무엇을 하는 프로그램인가](#1-무엇을-하는-프로그램인가)

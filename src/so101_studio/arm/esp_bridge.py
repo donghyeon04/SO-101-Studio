@@ -12,7 +12,7 @@ PREFIX = "esp32:"
 FAKE = "fake"
 HB_S = 0.2  # 하트비트 주기. ESP32는 1.0초 넘게 없으면 그 자리에 세우고 닫는다
 RELAY_SLACK_MS = 70.0  # 직결 기준 패킷 대기(약 50ms)에 더하는 중계 왕복 여유(PC → USB → ESP32 → 서보 → USB). 실측 전 시작값: 12-03 실물에서 읽기가 1분에 한두 번 50ms를 넘었다. 분포는 hub.stats()·ARM-RELAY-STATS 기록으로 잰다
-READ_RETRIES = 1  # 읽기(되풀이해도 안전)를 한 번 더 시도한다. 쓰기는 안 한다. 실패가 이어지면 comm_lost 0.5초 기준은 그대로다
+READ_RETRIES = 2  # 읽기(되풀이해도 안전)를 두 번 더 시도한다(총 3번). 쓰기는 안 한다. 12-04 실물 집는 동작 중 COMM-LOST 4번(runs/20261204-170357·170710·170759·171213): 응답 유실 90/2000, p99 78ms, max 125ms인데 1번 재시도로는 모자랐다. 비용: 진짜 끊김 감지 약 0.5 → 0.7초, comm_s 0.5와 ESP32 1.0초 침묵 정지는 그대로
 
 
 class BridgeError(RuntimeError):

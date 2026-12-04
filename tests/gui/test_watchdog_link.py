@@ -180,3 +180,21 @@ def test_alive_needs_a_recent_tick_when_the_watchdog_reports_it():
     assert not link.alive
     link.status = {"sim": True}  # 옛 감시 프로세스(필드 없음)는 응답만으로 판정
     assert link.alive
+
+
+def test_blocked_event_loop_is_reported_as_heartbeat_lag(fake_watchdog):
+    """12-04 실물 WATCHDOG-TRIP(heartbeat 끊김: server): 서버 heartbeat 성공 사이가 LAG_S를 넘으면 on_lag로 실행 기록에 남긴다."""
+    import time
+
+    link, lags = _link(fake_watchdog), []
+    link.on_lag = lags.append
+
+    async def go():
+        task = asyncio.create_task(link.run())
+        await asyncio.sleep(0.5)
+        time.sleep(0.8)  # noqa: ASYNC251 - 이벤트 루프를 일부러 막는다
+        await asyncio.sleep(0.5)
+        task.cancel()
+
+    asyncio.run(go())
+    assert len(lags) == 1 and lags[0]["since_last_hb_s"] > 0.6 and lags[0]["loop_gap_s"] > 0.6 and lags[0]["failed_hb"] == 0

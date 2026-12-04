@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 
 import httpx
 
@@ -12,6 +13,7 @@ STOP_PORT = 8091
 HB_S = 0.2
 STATUS_EVERY = 5  # heartbeat 5번에 한 번(1초) 상태를 읽는다
 TIMEOUT_S = 0.15
+LAG_S = 0.6  # 서버 heartbeat 성공 사이가 이보다 길면 on_lag로 남긴다(감시는 1.0초에 작동)
 TICK_STALE_S = 1.5  # 감시 루프가 이만큼 돌지 않았으면 죽은 것으로 본다(필드는 REQ-043부터, 없으면 응답만으로 판정)
 
 def browser_hb_js(port: int = PORT) -> str:
@@ -44,6 +46,7 @@ class WatchdogLink:
         self.run_dir: str | None = None  # 감시 기록을 남길 실행 폴더. 다시 연결하면 폴더가 새로 생긴다
         self._armed = False
         self._proc: subprocess.Popen | None = None
+        self.on_lag = None  # on_lag(dict): 서버 heartbeat가 LAG_S 넘게 못 간 일을 실행 기록에 남긴다(12-04 실물 WATCHDOG-TRIP 원인 찾기)
 
     def start(self, run_dir: str | None = None) -> None:
         """감시 프로세스를 띄운다. 이미 떠 있어도 기록은 등록할 때 이번 실행 폴더로 옮긴다. 이미 떠 있으면 그것을 쓴다. Windows에서는 같은 포트에 두 번 열려 요청이 아무 쪽으로나 간다."""
@@ -83,11 +86,17 @@ class WatchdogLink:
     async def run(self) -> None:
         """이벤트 루프에서 돈다. 루프가 멈추면 heartbeat도 멈추고, 그것을 감시 프로세스가 본다."""
         base = f"http://127.0.0.1:{self.port}"
-        n = 0
+        n, last_ok, fails, loop_t = 0, None, 0, time.monotonic()
         async with httpx.AsyncClient(timeout=TIMEOUT_S) as client:
             while True:
+                now = time.monotonic()
+                loop_gap, loop_t = now - loop_t, now  # 이벤트 루프가 sleep 뒤 늦게 돌아왔는가
                 try:
                     await client.get(f"{base}/hb", params={"src": "server"})
+                    done = time.monotonic()
+                    if last_ok is not None and done - last_ok > LAG_S and self.on_lag:  # 루프 멈춤인지(loop_gap) heartbeat 실패 연속인지(fails) 가른다
+                        self.on_lag({"since_last_hb_s": round(done - last_ok, 3), "loop_gap_s": round(loop_gap, 3), "failed_hb": fails})
+                    last_ok, fails = done, 0
                     if self.want_armed and not self._armed:
                         body = {"armed": True, "pid": os.getpid(), "stop_port": self.stop_port}
                         if self.run_dir:  # 받아 주지 않으면(400) 감시 꺼짐으로 보고 실제 팔을 막는다
@@ -98,5 +107,6 @@ class WatchdogLink:
                         self.status = (await client.get(f"{base}/status")).json()
                 except (httpx.HTTPError, ValueError):
                     self.status, self._armed = None, False  # 다시 살아나면 등록부터 다시 한다
+                    fails += 1
                 n += 1
                 await asyncio.sleep(HB_S)

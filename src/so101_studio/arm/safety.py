@@ -178,6 +178,7 @@ class HealthMonitor:
         self._over_since: dict[str, float] = {}
         self._down: dict[str, float | None] = {"read": None, "write": None}  # 끊김 시계는 읽기와 쓰기를 따로 센다: 쓰기가 성공해도 읽기 실패 시계를 지우지 못한다
         self._last_ok: dict[str, float | None] = {"read": None, "write": None}
+        self._fails = {"read": 0, "write": 0}  # 마지막 성공 뒤 실패한 시도 수
 
     @property
     def _comm_down_since(self) -> float | None:
@@ -204,16 +205,19 @@ class HealthMonitor:
         서보가 쓰기는 받는데 읽기가 안 되는 상태를 놓치지 않으려는 것이다 (REQ-032)."""
         for k in ((kind,) if kind else ("read", "write")):
             self._down[k] = None
+            self._fails[k] = 0
             self._last_ok[k] = now
 
     def comm_failed(self, now: float, kind: str = "read") -> str | None:
         """끊김 시간은 마지막으로 통신이 된 시각부터 잰다(처음 실패를 본 시각이 아니라): 읽기가 드문 정지 중에도 끊긴 뒤 0.5초쯤에 fault가 난다.
-        읽기와 쓰기 중 어느 쪽이든 comm_s 넘게 이어지면 comm_lost."""
+        읽기와 쓰기 중 어느 쪽이든 comm_s 넘게 이어지고 실패한 시도가 2번 이상이면 comm_lost."""
+        self._fails[kind] += 1
         if self._down[kind] is None:
             lo = self._last_ok[kind]
             self._down[kind] = lo if lo is not None and 0 <= now - lo < self.comm_s * 2 else now
         return self.comm_lost(now)
 
     def comm_lost(self, now: float) -> str | None:
-        """새 실패를 알리지 않고, 이미 시작된 끊김이 comm_s를 넘었는지만 본다."""
-        return "comm_lost" if any(now - v >= self.comm_s for v in self._down.values() if v is not None) else None
+        """새 실패를 알리지 않고, 이미 시작된 끊김이 comm_s를 넘었는지만 본다. 실패가 1번뿐이면 시간이 지나도 끊김이 아니다:
+        느리게 실패한 읽기 하나는 보고될 때 이미 comm_s 가까이 지나 있어, 다음 읽기로 확인한다(12-04 실물 CHECK의 거짓 comm_lost 4번)."""
+        return "comm_lost" if any(v is not None and self._fails[k] >= 2 and now - v >= self.comm_s for k, v in self._down.items()) else None

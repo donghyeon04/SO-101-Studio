@@ -182,6 +182,8 @@ class Backend:
         self._closing = False
         self.state = State()
         self.link = link
+        if link is not None:  # 서버 heartbeat가 늦은 일을 실행 기록에 남긴다(감시 작동 원인 찾기)
+            link.on_lag = lambda d: getattr(self, "arm", None) and self.arm.log_event("gui_lag", d, level="WARN", code="GUI-HB-LAG")
         self.share, self.web_port = share, web_port  # 다른 기기 보기(결정 0047): 상태줄 '공유 중' 배지와 주소
         self.scene: Scene3D | None = None
         self.reach = EMPTY

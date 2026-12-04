@@ -8,7 +8,7 @@ from collections.abc import Callable
 
 from ..core.events import EventBus
 from ..core.types import DetectedObject, TaskEvent
-from ..perception.ultrasonic.demo_match import match_demo
+from ..perception.ultrasonic.demo_match import MIN_CHORD_MM, match_demo
 from .policy import choose, explain, reachable
 from .trail import PoseTrail
 
@@ -151,23 +151,52 @@ class TaskRunner:
         return self._check(cand)
 
     def _demo_object(self, res: DetectedObject):
-        """CHECK 결과를 시연 목록과 맞춘다. (맞춘 DetectedObject | None, 목록 항목 | None, match_demo의 info). 크기는 목록, 위치·신뢰도는 CHECK 값(모호하면 낮춘다)."""
+        """CHECK 결과를 시연 목록과 맞춘다. (맞춘 DetectedObject | None, 목록 항목 | None, match_demo의 info). 크기는 목록, 위치·신뢰도는 CHECK 값(모호하면 낮춘다).
+        목록 밖(foreign)이거나 이미 옮긴 물체로 맞은(already_moved: 놓은 것은 후보에서 빠지므로 오인식) 후보는 아직 안 쓴 것 가운데 오차가 가장 작은 물체로 본다
+        (2026-12-04 사용자 결정, 허용 오차 밖이어도). 한 현만 잡힌 후보(one_chord)도 안 쓴 것 가운데 고른다(_one_chord). 이때 항목에 measured=True: 실제 폭은 모른다."""
         info: dict = {}
         m = match_demo(res, self.demo.objects, self._used, info=info, **self.demo.match)
+        if m is None and info.get("reason") in ("foreign", "already_moved") and (free := [o for o in self.demo.objects if o["id"] not in self._used]):
+            best = min(free, key=lambda o: info["errors"][o["id"]])
+            m = match_demo(res, [best], set(), **{**self.demo.match, "chord_tol_mm": math.inf})  # 쥐는 각은 고른 물체 크기로 다시 맞춘다
+            info.update(fallback="nearest_unused", event="US-MATCH-FALLBACK")
+        elif m is None and info.get("reason") == "one_chord" and max(info["c3"], info["c4"]) >= MIN_CHORD_MM and (free := [o for o in self.demo.objects if o["id"] not in self._used]):
+            m = self._one_chord(free, info)
+        elif m is not None and info.get("event") == "US-MATCH-AMBIG":  # 이미 안 쓴 것 가운데 오차 최소다: 기록만 남긴다
+            info.update(reason="ambiguous", fallback="nearest_unused")
         if code := info.get("event"):  # US-MATCH-AMBIG | US-MATCH-SKIP: match_demo는 순수 함수라 발행은 여기서
             emit = getattr(getattr(self.skills, "ctl", None), "_emit", None)
             if emit:
-                emit("us_match", "WARN", code, {"candidate": res.id, "matched": m and m[0], **{k: info.get(k) for k in ("reason", "c3", "c4", "phi", "errors")}})
+                emit("us_match", "INFO" if code == "US-MATCH-FALLBACK" else "WARN", code, {"candidate": res.id, "matched": m and m[0], **{k: info.get(k) for k in ("reason", "fallback", "c3", "c4", "phi", "errors", "chord_mm", "distances") if k in info}})
         if m is None:
             return None, None, info
         item = next(o for o in self.demo.objects if o["id"] == m[0])
-        return DetectedObject(id=item["id"], x_mm=res.x_mm, y_mm=res.y_mm, angle_deg=m[1], width_mm=float(item["width_mm"]), length_mm=float(item["length_mm"]),
+        if info.get("event") == "US-MATCH-FALLBACK":
+            item = {**item, "measured": True}
+        angle = m[1]
+        if angle is None and item["width_mm"] != item["length_mm"]:  # 직사각형에 각도가 없으면 집기가 0°로 보고 긴 변으로 벌린다: 긴 현 쪽 축(L3는 φ, L4는 φ+90°)
+            angle = ((res.angle_deg or 0.0) + (90 if res.width_mm > res.length_mm else 0)) % 180
+            emit = getattr(getattr(self.skills, "ctl", None), "_emit", None)
+            if emit and min(res.width_mm, res.length_mm) >= MIN_CHORD_MM:  # 한 현(c > (폭+대각선)/2, 잰 선이 긴 변을 따라감)은 예상한 경우다. 그 밖은 남긴다
+                emit("us_match", "WARN", "US-MATCH-NO-ANGLE", {"candidate": res.id, "matched": item["id"], "c3": res.length_mm, "c4": res.width_mm, "phi": res.angle_deg, "angle_deg": angle})
+        return DetectedObject(id=item["id"], x_mm=res.x_mm, y_mm=res.y_mm, angle_deg=angle, width_mm=float(item["width_mm"]), length_mm=float(item["length_mm"]),
                               confidence=max(res.confidence + info.get("confidence_delta", 0.0), 0.0), source=res.source, height_mm=float(item["height_mm"])), item, info
+
+    @staticmethod
+    def _one_chord(free: list[dict], info: dict) -> tuple[str, float]:
+        """잰 현 c 하나로 고른다: c가 [폭, 대각선]에 드는 것 가운데 |c - 폭|이 최소, 드는 것이 없으면 그 구간까지 거리 최소. 긴 축은 잰 선에 수직(L3는 φ, L4는 φ+90°)."""
+        c = max(info["c3"], info["c4"])
+        gap = {o["id"]: max(o["width_mm"] - c, c - math.hypot(o["width_mm"], o["length_mm"]), 0.0) for o in free}  # 구간까지 거리(안이면 0)
+        best = min(free, key=lambda o: (gap[o["id"]], abs(c - o["width_mm"])))
+        info.update(fallback="nearest_unused", event="US-MATCH-FALLBACK", chord_mm=round(c, 1),
+                    distances={o["id"]: {"range_gap_mm": round(gap[o["id"]], 1), "width_diff_mm": round(abs(c - o["width_mm"]), 1)} for o in free})
+        return best["id"], ((info["phi"] or 0.0) + (90 if c == info["c3"] else 0)) % 180
 
     def _pick(self, obj, item):
         if item is None:
             return self.skills.pick(obj, self.skills.place_targets(zone=self.zone))
-        return self.skills.pick(obj, [(item["slot"]["x_mm"], item["slot"]["y_mm"])], width_only=True)
+        extra = {"measured": True} if item.get("measured") else {}
+        return self.skills.pick(obj, [(item["slot"]["x_mm"], item["slot"]["y_mm"])], width_only=True, **extra)
 
     def _skip(self, obj, r) -> None:
         """다시 집어도 소용없는 이유(height_required)로 이 물체를 건너뛴다: 이유를 PICK 이벤트에 남기고 이번 작업에서는 다시 고르지 않는다 (GUI가 보인다)."""
@@ -267,9 +296,12 @@ class TaskRunner:
                 detail = {}
                 if res is not None and self.demo is not None:
                     res, item, info = self._demo_object(res)
-                    detail = {"demo_id": item and item["id"]}  # None = 목록에 없거나 이미 옮긴 물체라 건너뜀(status는 ok 그대로)
-                    if item is None:
-                        detail["demo_reason"] = info.get("reason")  # already_moved | foreign | one_chord
+                    detail = {"demo_id": item and item["id"]}  # None = 놓을 시연 자리가 없어 건너뜀(status는 ok 그대로)
+                    if info.get("reason"):
+                        detail["demo_reason"] = info["reason"]  # already_moved | one_chord | foreign | ambiguous (fallback이 붙으면 집는다)
+                    if info.get("fallback"):
+                        detail.update(fallback=info["fallback"], errors={k: round(v, 1) for k, v in info.get("errors", {}).items()},
+                                      **{k: info[k] for k in ("chord_mm", "distances") if k in info})
                     misses = 0 if item else misses + 1
                     if item is None:
                         rescanned = was_rescanned  # 후보를 지우지 않으니 건너뜀은 RESCAN을 다시 열지 않는다

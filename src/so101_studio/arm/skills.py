@@ -578,14 +578,15 @@ class Skills:
             return fail
         return SimpleNamespace(gap0=gap0, gap_end=gap_end, v0=v0, v_end=v_end, t=t, q_hover=q_hover, down=down, closing=closing)
 
-    def pick(self, obj: DetectedObject, place_targets: list[tuple[float, float]] | None = None, width_only: bool = False) -> MotionResult:
+    def pick(self, obj: DetectedObject, place_targets: list[tuple[float, float]] | None = None, width_only: bool = False, measured: bool = False) -> MotionResult:
         """고정 턱 1개 + 가동 턱 1개. URDF 기하(결정 0009, 0010, 0011): 기준점(gripper_frame)은 고정 턱 안쪽 면 위에 있고 가동 턱은 +m 쪽이다.
         (1) 틈을 최대로 벌리고(기본), 두 턱 끝의 중간점이 물체에 오도록 손 위치를 정해 내려간다(NVIDIA 포럼의 grasp_center 방식),
         (2) 턱 축이 팔이 뻗은 방향이면 손을 기울여 V자를 대칭에 가깝게 만들고, 닫을수록 기울기를 푼다,
         기울인 계획이 손목 한계로 안 풀리면(ik_fail) 높이를 알 때만 수직으로 틈·높이를 다시 계산해 한 번 더 한다 (REQ-055),
         (3) 닫을 때 중간점이 물체 중심에 머물도록 손을 같이 보낸다(F1 Hand '닫으며 중심 쪽으로 이동'),
         (4) 그리퍼가 명령보다 앞서 멈추면(접촉) 그 자리에서 정지한다. 물체 크기를 몰라도 된다.
-        병렬 그리퍼 + grasp_approach auto면 기울기 후보를 고른다(6.6.1). place_targets(놓을 점 목록)가 없으면 수직이다. width_only면 폭 면만 문다(시연 물체, 11.3.6)."""
+        병렬 그리퍼 + grasp_approach auto면 기울기 후보를 고른다(6.6.1). place_targets(놓을 점 목록)가 없으면 수직이다. width_only면 폭 면만 문다(시연 물체, 11.3.6).
+        measured면 실제 폭을 몰라(목록 밖 물체) 쥠 판정에서 폭을 모르는 것으로 보고, 쥔 크기는 실제 멈춘 틈 이상으로 기억한다."""
         self.placed = [o for o in self.placed if math.hypot(o[0] - obj.x_mm, o[1] - obj.y_mm) > 40.0]  # 집어 간 물체는 더 이상 장애물이 아니다
         self.placed_angle = {k: v for k, v in self.placed_angle.items() if math.hypot(k[0] - obj.x_mm, k[1] - obj.y_mm) > 40.0}
         self.placed_size = {k: v for k, v in self.placed_size.items() if math.hypot(k[0] - obj.x_mm, k[1] - obj.y_mm) > 40.0}
@@ -677,6 +678,7 @@ class Skills:
         stall = self.cfg.grip_detect == "stall"
         if contact and stall:  # 병렬 집기 감지(6.6, 결정 0078): 멈춘 턱 폭 w로 판정. 기울인/auto 접근은 W = 무는 치수 gc, G = appr.gap0
             W, G = (appr.gap_c, appr.gap0) if appr is not None else (float(obj.width_mm), plan.gap0)
+            W = 0.0 if measured else W
             w = self._gap_mm(self._q().gripper)
             why = self._grip_verdict(w, W, G)
             contact = why is None
@@ -695,7 +697,7 @@ class Skills:
                 self.last_pick_info.update(no_grip=True, **widths)
                 self.ctl._emit("pick_no_grip", "WARN", "ARM-PICK-NO-GRIP", widths)
         if contact:  # 접촉: 목표를 지금 위치에서 예압만큼만 더 닫힌 쪽으로 두고(계속 미는 것을 없앤다), 들고 가는 동안 조임 한계를 낮춘다. 되돌리는 것은 place가 끝난 뒤
-            self.grip = {"tilted": bool(tilt_ok), "tip_h": float(t), "obj_h": float(obj.height_mm), "obj_w": float(obj.width_mm), "obj_l": float(obj.length_mm), "held_gap": float(self._gap_mm(self._q().gripper)), "yaw": float(yaw), "angle": float(obj.angle_deg or 0.0)}  # 놓기가 같은 기울기·높이로 내려가도록 기억한다 (11.3.2)
+            self.grip = {"tilted": bool(tilt_ok), "tip_h": float(t), "obj_h": float(obj.height_mm), "obj_w": max(float(obj.width_mm), self._gap_mm(self._q().gripper) if measured else 0.0), "obj_l": float(obj.length_mm), "held_gap": float(self._gap_mm(self._q().gripper)), "yaw": float(yaw), "angle": float(obj.angle_deg or 0.0)}  # 놓기가 같은 기울기·높이로 내려가도록 기억한다 (11.3.2)
             if appr is not None:  # 기운 접근: 놓기가 같은 β·φ로 놓는다. 놓은 물체 각도 = 집을 때 각도 + (놓는 점 방위 - 집는 방위)라 yaw 자리에 집는 방위를 둔다
                 self.grip.update(approach=appr.ap, yaw=appr.ap["pick_az_deg"])
             near = min(self.known_objects, key=lambda o: math.hypot(o[0] - obj.x_mm, o[1] - obj.y_mm), default=None)  # 집었다: 가장 가까운 한 항목만 장애물에서 뺀다(붙어 있는 이웃은 남긴다). GUI 자동 실행은 집는 물체까지 알려 준다. no_object·집기 실패면 그대로 둔다

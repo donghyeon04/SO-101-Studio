@@ -64,6 +64,25 @@ def _near(p, poly, tol) -> bool:
     return False
 
 
+def unmeasured_axes(dirs) -> list[str]:
+    """메아리를 낸 확인선의 방향들 -> 중심을 못 잰 작업대 축. 선은 자기 방향의 중심만 말해 주므로 모두 나란하면 수직 축은 레이더 값 그대로다."""
+    if not dirs:
+        return ["x", "y"]
+    x, y = dirs[0]
+    if any(abs(u[0] * y - u[1] * x) >= 0.5 for u in dirs):
+        return []
+    return ["y" if abs(x) >= abs(y) else "x"]
+
+
+def ring_offset(th, r):
+    """원에서 메아리가 난 각도들(rad) -> (한쪽 쏠림 0~1, 메아리 점 평균의 원 중심에서의 벡터 mm).
+    물체가 원 중심에 있으면 메아리는 마주 보고 나거나 고르게 나 쏠림이 작다. 한쪽에만 나면 중심이 어긋난 것이고 2θ 평균은 면 방향이 아니다."""
+    if not th:
+        return 0.0, (0.0, 0.0)
+    x, y = sum(map(math.cos, th)) / len(th), sum(map(math.sin, th)) / len(th)
+    return math.hypot(x, y), (x * r, y * r)
+
+
 class Probe:
     """CheckProbe 구현. 경로는 제너레이터가 한 구간씩 내고, feed()의 점(x, y, z, d)을 받아 다음 구간을 정한다."""
 
@@ -117,6 +136,10 @@ class Probe:
                     self.info.setdefault("self_retry", []).append({"stage": name, "yaw": self._lyaw})
             else:
                 self._retry = None if self._self_seen else (self._pulled(sensor_pts) if status == "ik_fail" else None)
+                if self._retry is None and (status == "ik_fail" or self_hit) and self._fixed:  # 마지막: 고정 손목 각도로 당기기 전 경로를
+                    self._lyaw, self._retry = self._fixed.pop(0), list(self._piece)
+                    self._tried.add(self._lyaw)
+                    self.info.setdefault("fixed_retry", []).append({"stage": name, "yaw": self._lyaw})
                 if self_hit:
                     self.info.setdefault("self_retry", []).append({"stage": name, "yaw": None})  # 바꿀 yaw가 남지 않아 포기
             if self._retry is None:
@@ -216,6 +239,12 @@ class Probe:
         inside = {y: all(self._inside(p, y) for p in dense) for y in ys}
         return sorted((y for y in ys if anywhere or inside[y]), key=lambda y: (not inside[y], abs((y - yaw + 180) % 360 - 180)))
 
+    def _fixed_yaws(self):
+        """check.line_yaw_abs_deg에서 아직 안 낸 각도. 도달 범위(손끝 반경만)는 실물 wrist_roll 이음매를 몰라 판정하지 않고,
+        다른 각도·당기기가 다 안 된 뒤에만 쓴다(먼저 쓰면 벤치마크 성공률이 떨어진다)."""
+        ys = [(y + 180) % 360 - 180 for y in self.cfg.check.get("line_yaw_abs_deg") or []]
+        return [y for y in ys if all(abs((y - t + 180) % 360 - 180) > 1e-6 for t in self._tried)]
+
     def _clip(self, pts, yaw=None):
         """PR #71: 손끝이 도달 범위(tool_reach_mm) 밖인 점을 건너뛴다. 끊기면 조각마다 따로 follow_path를 부른다.
         전부 범위 안이면 원래 꼭짓점 그대로 한 구간이다."""
@@ -245,6 +274,7 @@ class Probe:
         for pc, self._lyaw in plan:
             self._pull_mm, self._self_seen, self._tried = 0.0, False, {self._lyaw}
             self._yaw_alts = self._alt_yaws(pc, self._lyaw)
+            self._piece, self._fixed = pc, self._fixed_yaws()
             pts = yield self._seg_of(name, pc)
             while pts is UNREACHABLE and self._retry:  # ik_fail: feed가 첫 점을 당겨 둔 경로로 다시
                 self._retry, retry = None, self._retry
@@ -310,6 +340,10 @@ class Probe:
         if not runs:
             return None, runs, samples
         r = min(runs, key=lambda r: 0 if r["s0"] <= half <= r["s1"] else min(abs(r["s0"] - half), abs(r["s1"] - half)))
+        lo, hi = min(s[0] for s in samples), max(s[0] for s in samples)  # 실제로 지나간 범위(잘린 조각·당긴 첫 점 포함)
+        ends = [e for e, t in (("start", r["s0"] <= lo + c.sample_mm), ("end", r["s1"] >= hi - c.sample_mm)) if t]
+        if len(ends) == 2 and hi - lo < 4 * c.sample_mm:  # 조금 가다 만 조각은 모서리를 하나도 못 봐 중심을 말해 주지 않는다(실물 12-04: 2mm)
+            return None, runs, samples
         s0, s1, merged = r["s0"], r["s1"], False
         cap = c.get("max_extent_mm") or 0
         if cap:  # 8.10 N2: 물체 하나로 보기엔 긴 구간 = 이웃이 붙었다. 후보 중심 쪽 끝에서 상한 길이만 쓴다
@@ -322,7 +356,7 @@ class Probe:
                     s0 = s1 - keep
         mid = (s0 + s1) / 2
         hit = {"xy": (start[0] + u[0] * mid, start[1] + u[1] * mid), "extent": s1 - s0 + c.sample_mm, "merged": merged,
-               "h": r["h"], "z": r["z"], "broken": r["broken"],
+               "h": r["h"], "z": r["z"], "broken": r["broken"], "truncated": ends,  # 메아리가 지나간 끝까지 이어짐: 길이는 하한
                "cut": any(abs(s - cp) <= 1.5 * c.sample_mm for cp in cuts for s in (s0, s1))}  # N2로 자른 끝 기준
         return hit, runs, samples
 
@@ -411,6 +445,7 @@ class Probe:
             u1 = (1.0, 0.0)
         h1 = yield from self._line(cand, u1, "L1")
         c1 = h1["xy"] if h1 else cand
+        grid = False
         self._estimate("L1", c1, spread=h1["extent"] / 2 if h1 else c.line_mm / 2)
         h2 = yield from self._line(c1, (-u1[1], u1[0]), "L2")
         exts = [h["extent"] for h in (h1, h2) if h]
@@ -421,7 +456,7 @@ class Probe:
             if g is None:
                 self._estimate("none", None)
                 return None  # 레이더 오검출
-            c1, spread = g, 50
+            c1, spread, grid = g, 50, True
             self._estimate("GRID", g, spread=spread)
         ctr = h2["xy"] if h2 else c1
 
@@ -445,6 +480,15 @@ class Probe:
         sx = sum(math.sin(2 * t) for t in th)
         cx = sum(math.cos(2 * t) for t in th)
         R = math.hypot(sx, cx) / len(th) if th else 0.0
+        side, (mx, my) = ring_offset(th, ring_r)
+        missed = [n for n in ("L1", "L2") if n in self.info.get("unreachable", [])]  # 팔이 못 가 중심이 레이더 값인 축
+        if missed and c.get("ring_one_sided") and side > c.ring_one_sided:
+            R = 0.0  # 방향을 믿지 않는다(12-04 실물 131216: 45° 정사각형이 한쪽 호만 남겨 R 0.63, φ 106°)
+            if len(cells) >= 4 and len(missed) == 1:  # 못 간 축 방향으로만 호 쪽으로 옮긴다
+                ux, uy = u1 if missed == ["L1"] else (-u1[1], u1[0])
+                d = 0.5 * (mx * ux + my * uy)  # 호는 물체 가장자리라 점 평균의 절반만
+                ctr = (ctr[0] + d * ux, ctr[1] + d * uy)
+                self.info["ring_shift_mm"] = (d * ux, d * uy)
         phi = (math.atan2(sx, cx) / 2) % math.pi if R > 0.3 else 0.0
         u3 = (math.cos(phi), math.sin(phi))
         angle = math.degrees(phi) if R > 0.3 else None
@@ -452,6 +496,9 @@ class Probe:
 
         h3, h4 = yield from self._cross(ctr, u3)
         u4 = (-u3[1], u3[0])
+        dirs = [u for h, u in ((h1, u1), (h2, (-u1[1], u1[0])), (h3, u3), (h4, u4)) if h]
+        if not grid and (axes := unmeasured_axes(dirs)):
+            self.info["center_unmeasured"] = axes  # 실행기가 레이더 값 그대로인 축을 구분한다(12-04 실물 124859: y)
         # 최종 중심 = 2차 중심 + L3가 말해 주는 긴 축 쪽 치우침 + L4가 말해 주는 짧은 축 쪽 치우침
         a_off = ((h3["xy"][0] - ctr[0]) * u3[0] + (h3["xy"][1] - ctr[1]) * u3[1]) if h3 else 0.0
         b_off = ((h4["xy"][0] - ctr[0]) * u4[0] + (h4["xy"][1] - ctr[1]) * u4[1]) if h4 else 0.0
@@ -470,8 +517,11 @@ class Probe:
         if any(h.get("merged") for h in hs):
             conf -= 0.2  # 8.10 N2: 이웃이 붙은 구간을 잘랐다
             self.info["merged"] = True
-        if any(h["cut"] for h in hs):
-            conf -= 0.2  # 메아리 구간이 도달 범위로 잘린 끝에 닿았다(#71)
+        truncated = {n: h["truncated"] for n, h in (("L3", h3), ("L4", h4)) if h and h["truncated"]}
+        if truncated:
+            self.info["truncated"] = truncated  # 그 크기 선은 실제보다 짧을 수 있다
+        if truncated or any(h["cut"] for h in hs):
+            conf -= 0.2  # 메아리 구간이 도달 범위로 잘린 끝(#71)이나 지나간 끝에 닿았다
         if self.info.get("unreachable"):
             conf -= 0.2  # 못 간 구간이 있어 덜 믿는다
         self.info.update(R=R, h_mm=statistics.median(h["h"] for h in hs) if hs else 0.0, stages=len(hs))
@@ -479,7 +529,7 @@ class Probe:
         self._estimate("L34" if self.info["stage_names"][-1] == "L34" else "L4", c4, angle=angle, strength=R,
                        size=(size(h3), size(h4)), spread=0)
         return DetectedObject(id=self.cand.id, x_mm=c4[0], y_mm=c4[1], angle_deg=angle,
-                              width_mm=size(h4), length_mm=size(h3), confidence=conf, source="ultrasonic",
+                              width_mm=size(h4), length_mm=size(h3), confidence=max(conf, 0.0), source="ultrasonic",
                               height_mm=self.info["h_mm"])
 
     def _estimate(self, stage, center, angle=None, strength=None, size=None, spread=None):

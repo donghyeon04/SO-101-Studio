@@ -334,6 +334,8 @@ class ArmService:
         try:
             h = self.driver.read_health()
         except Exception as e:  # noqa: BLE001 읽지 못하는 것도 정보다
+            if why == "status_loop_error" and self.ctl is not None:
+                self.ctl.note_comm(False)  # 실패 직후의 두 번째 읽기: 정지 중 끊김 확인이 다음 상태 주기까지 밀리지 않게
             self._log("load_probe", {"why": why, "error": repr(e)[:120]}, "WARN", "ARM-LOAD-PROBE")
             return
         self._log("load_probe", {"why": why, "torque": h.get("torque"), "status_bits": h.get("status_bits"), "load_pct": h.get("load_pct"),

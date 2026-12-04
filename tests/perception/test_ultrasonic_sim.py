@@ -543,6 +543,8 @@ def test_kin_reach_hover_band_reports_ik_fail():
 
 def _pull_probe(tmp_path, **check):
     check.setdefault("line_yaw_alt_deg", [])  # 첫 점 당기기만 본다(결정 0075의 다른 yaw로 다시는 아래 시험)
+    check.setdefault("line_yaw_abs_deg", [])
+    check.setdefault("retry_pull_mm", 2)
     cfg, clk, esp, arm = build([Box(300, 235, 0)], **check)
     src = make_source(cfg, clk, esp, arm, tmp_path)
     return src.start_check(src.scan().objects[0])
@@ -655,7 +657,7 @@ def test_tool_reach_by_gripper():
 
     assert load_config().check.tool_reach_mm == {"min": 100, "max": 255}
     assert load_config(gripper="single_jaw").check.tool_reach_mm == {"min": 100, "max": 255}
-    assert load_config(gripper="parallel").check.tool_reach_mm == {"min": 95, "max": 230}
+    assert load_config(gripper="parallel").check.tool_reach_mm == {"min": 115, "max": 230}
     assert load_config(gripper="parallel", tool_reach_mm={"min": 50, "max": 265}).check.tool_reach_mm == {"min": 50, "max": 265}
 
 
@@ -663,12 +665,12 @@ def test_benchmark_gripper_flows_into_check_reach():
     """벤치마크 build(gripper=...)가 실제 CHECK와 같은 길(load_config)로 그리퍼별 값을 읽는다."""
     from so101_studio.perception.ultrasonic.benchmark import build
 
-    assert build([], gripper="parallel")[0].check.tool_reach_mm.min == 95
+    assert build([], gripper="parallel")[0].check.tool_reach_mm.min == 115
     assert build([])[0].check.tool_reach_mm.min == 100
 
 
 @pytest.mark.slow  # 팔 서비스를 만들어 각 약 11초
-@pytest.mark.parametrize(("gripper", "lo", "hi"), [("single_jaw", 100, 255), ("parallel", 95, 230)])
+@pytest.mark.parametrize(("gripper", "lo", "hi"), [("single_jaw", 100, 255), ("parallel", 115, 230)])
 def test_make_ultrasonic_source_reads_reach_from_arm_gripper(gripper, lo, hi, tmp_path):
     """service/ultrasonic.py의 한 줄: 팔 cfg의 그리퍼 종류가 check.tool_reach_mm(그리퍼별)로 이어진다."""
     from so101_studio.arm.sim_driver import SimDriver
@@ -697,7 +699,7 @@ def test_real_source_flips_arm_sensor_offset_y_but_sim_keeps_it(monkeypatch):
     monkeypatch.setattr(us, "Link", lambda *a, **k: types.SimpleNamespace(clock=None))
     real = us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.arm_sensor_offset_mm
     assert (real.x, real.y, real.z) == (0.0, -66.5, 92.0)
-    assert us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.check.size_beam_half_deg == 2.0
+    assert us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.check.size_beam_half_deg == 7.5
     assert "size_beam_half_deg" not in load_config().check  # 시뮬레이션은 beam_half_deg를 그대로
     assert us.make_ultrasonic_source(None, sim=False, port="COMX").cfg.check.line_mm == 140
     assert load_config().check.line_mm == 180
@@ -851,6 +853,20 @@ def test_self_contact_tries_other_yaw_without_pull(tmp_path):
     assert len(seen) == 5  # 후보 yaw + alt 넷
     assert all(p["mm"] == 0 for p in probe.info.get("pulled", [])) and probe.info["unreachable"][0] == name  # 다시 낸 기록(pulled)에 당긴 거리는 0
     assert [e["yaw"] for e in probe.info["self_retry"]] == [*seen[1:], None]
+
+
+def test_fixed_yaws_are_the_last_resort(tmp_path):
+    """check.line_yaw_abs_deg: 다른 yaw와 당기기가 다 안 되면 고정 손목 각도로 당기기 전 경로를 낸다(도달 범위 판정 없이, 실물 wrist_roll 이음매)."""
+    probe = _pull_probe(tmp_path, line_yaw_abs_deg=[33, 255], retry_pull_max_mm=4)
+    probe.next_segment()
+    name, sensor, yaws = probe._cur[0], probe._cur[2], []
+    for _ in range(4):  # 당기기 2번 -> 고정 각도 2개
+        probe.feed([], "ik_fail")
+        yaws.append((probe.next_segment().yaw_deg, probe._cur[2] == sensor))
+    assert yaws[-2:] == [(33, True), (-105, True)]
+    probe.feed([], "ik_fail")
+    probe.next_segment()
+    assert probe.info["unreachable"] == [name]
 
 
 def test_other_out_of_bounds_reason_is_not_retried(tmp_path):

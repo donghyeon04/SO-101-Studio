@@ -1,16 +1,18 @@
 """결정 0090, arm-software-spec 11.3.6: 시연 목록 읽기·무시 원·실행기 연결·폭 면만 집기·놓기 yaw."""
 import itertools
 import math
+from dataclasses import replace
 
 import pytest
 from test_task import run
-from test_task_check import StubSource, UsSkills, cand, runner
+from test_task_check import StubSource, UsSkills, cand, runner, sim_studio
 from test_workbench_bin import parallel_cfg, rig
 
 from so101_studio.arm.skills import JAW_HALF_MM, _rect_gap
 from so101_studio.core.config import load_demo_objects, load_workspace
 from so101_studio.core.types import DetectedObject, MotionResult, ToolPose
 from so101_studio.perception.ultrasonic.demo_match import _chord, match_demo
+from so101_studio.perception.ultrasonic.model import Box
 
 DEMO = load_demo_objects()
 OK = MotionResult("ok", 1.0, ToolPose(0, 0, 0, 0))
@@ -204,3 +206,130 @@ def test_real_match_demo_never_swaps_30x100_and_40x80(truth):
         assert got is not None and got[0] != other, (off, e3, e4, got)
         if truth == "A" or e3 == e4 == 0:
             assert got[0] == truth, (off, e3, e4, got)
+
+
+class Foreign(StubSource):
+    """CHECK 결과가 목록의 어느 것과도 12mm 안으로 안 맞는 25×150(φ=10° 방향 150)."""
+
+    def start_check(self, c):
+        probe = super().start_check(c)
+        probe.result = lambda r=probe.result: replace(r(), length_mm=150.0, width_mm=25.0, angle_deg=10.0)
+        return probe
+
+
+class MeasuredSkills(DemoSkills):
+    def pick(self, obj, place_targets=None, width_only=False, measured=False):
+        self.measured = measured
+        return super().pick(obj, place_targets, width_only)
+
+
+def test_foreign_object_goes_to_the_nearest_unused_slot():
+    """2026-12-04 사용자 결정: 목록 밖 물체는 안 쓴 것 가운데 오차 최소(150×25면 A)의 크기·자리·yaw로 집어 놓는다."""
+    sk = MeasuredSkills()
+    tr = runner(Foreign([[cand(1, 200, 190)]]), skills=sk, demo=DEMO)
+    res, seen = run(tr)
+    (obj, targets, width_only), = sk.picks
+    assert (obj.id, obj.width_mm, obj.length_mm, obj.height_mm, obj.angle_deg) == ("A", 30, 100, 40, 25.0)  # 쥐는 각은 A 크기로 다시 맞춘 값(150은 A보다 길어 φ=10°에서 15° 벗어난다)
+    assert targets == [(360, 80)] and width_only and sk.measured and sk.places == [(360, 80, 90)] and res["picked"] == ["A"]
+    d = next(e.detail for e in seen if e.state == "CHECK" and e.result == "ok")
+    assert (d["demo_id"], d["demo_reason"], d["fallback"]) == ("A", "foreign", "nearest_unused") and d["errors"]["A"] == min(d["errors"].values()) > 12
+
+
+def test_foreign_object_picks_among_unused_and_is_skipped_when_all_are_used():
+    tr = runner(StubSource([[]]), skills=DemoSkills(), demo=DEMO)
+    res = DetectedObject("us-1", 200.0, 190.0, 10.0, 25.0, 150.0, 0.5, "ultrasonic")
+    tr._used = {"A"}
+    got, item, _ = tr._demo_object(res)
+    assert got.id == item["id"] == "C" and item["measured"] and (got.width_mm, got.length_mm) == (40, 80)
+    tr._used = {"A", "B", "C"}
+    assert tr._demo_object(res)[:2] == (None, None)
+    tr._used = set()
+    got, item, info = tr._demo_object(replace(res, length_mm=0.0, width_mm=0.0))
+    assert got is None and item is None and info["reason"] == "one_chord"  # 두 현 0은 버린다
+
+
+def test_ambiguous_match_is_recorded_as_nearest_unused():
+    tr = runner(StubSource([[]]), skills=DemoSkills(), demo=DEMO)
+    c = 56.6  # C의 45° 부근: B와 C의 오차가 3mm 안
+    got, item, info = tr._demo_object(DetectedObject("us-1", 200.0, 190.0, 10.0, c, c, 0.9, "ultrasonic"))
+    assert got and (info["reason"], info["fallback"]) == ("ambiguous", "nearest_unused") and "measured" not in item
+
+
+@pytest.mark.slow
+def test_sim_off_list_box_is_picked_and_placed_in_a_demo_slot(tmp_path):
+    """가상 ESP32: 목록 밖 크기(25×150) 상자 하나를 찾아 가장 가까운 시연 물체(A) 자리에 놓는다.
+    sim_studio(옛 받침·단동식 배치)를 쓴다: 그 작업대에서 닿는 배출 구역 칸을 시연 자리로 삼는다(기본 작업대 가상 CHECK는 대부분 one_chord)."""
+    st, src, arm = sim_studio(tmp_path, spread=[])
+    box = Box(180, 170, 0, 25, 150)
+    src.esp.boxes.append(box)
+    x, y = st.task.ws.zone_slots("right")[0]
+    st.task.demo = replace(DEMO, pick_x_max_mm=None, objects=[{**o, "slot": {"x_mm": x, "y_mm": y, "yaw_deg": 90}} for o in DEMO.objects])
+    seen = []
+    st.bus.subscribe("task", seen.append)
+    st.bus.subscribe("task", lambda e: e.state == "PLACE" and e.result == "ok" and setattr(st.task, "_stop", True))  # 첫 물체까지만(가상 상자는 CHECK 위치가 50mm 넘게 어긋나면 남는다)
+    res = st.start(blocking=True)
+    log = [(e.state, e.result, e.detail) for e in seen if e.state != "DECIDE"]
+    assert res["picked"] == ["A"], (res, log)
+    assert any(e.state == "CHECK" and e.detail.get("fallback") == "nearest_unused" for e in seen), log
+    arm.disconnect()
+
+
+def test_already_moved_candidate_falls_back_to_the_nearest_unused_slot():
+    """A를 옮긴 뒤 C를 30×90으로 재면 A 오차 10 ≤ 12라 already_moved였다: 안 쓴 C 자리로 집는다. 남은 자리가 없으면 건너뛴다."""
+    sk, logs = DemoSkills(), []
+    sk.ctl._emit = lambda kind, level, code, data: logs.append((level, code, data["matched"]))
+    tr = runner(StubSource([[]]), skills=sk, demo=DEMO)
+    res = DetectedObject("us-1", 200.0, 190.0, 10.0, 30.0, 90.0, 0.5, "ultrasonic")
+    tr._used = {"A"}
+    got, item, info = tr._demo_object(res)
+    assert got.id == "C" and item["measured"] and (info["reason"], info["fallback"]) == ("already_moved", "nearest_unused")
+    assert logs == [("INFO", "US-MATCH-FALLBACK", "C")]
+    tr._used = {"A", "B", "C"}
+    assert tr._demo_object(res)[:2] == (None, None) and logs[-1][:2] == ("WARN", "US-MATCH-SKIP")
+
+
+@pytest.mark.parametrize("used, picked", [(set(), "B"), ({"B"}, "C")])
+def test_one_chord_candidate_picks_an_unused_object_with_the_axis_across_the_chord(used, picked):
+    """2026-12-04 사용자 결정: c=61 한 현(L3, φ=10°)은 안 쓴 것 가운데 |c - 폭|이 최소인 것, 긴 축은 잰 선에 수직(100°)."""
+    tr = runner(StubSource([[]]), skills=DemoSkills(), demo=DEMO)
+    tr._used = set(used)
+    got, item, info = tr._demo_object(DetectedObject("us-1", 200.0, 190.0, 10.0, 0.0, 61.0, 0.5, "ultrasonic"))
+    assert (got.id, got.angle_deg, item["measured"]) == (picked, 100.0, True)
+    assert (info["reason"], info["fallback"], info["chord_mm"]) == ("one_chord", "nearest_unused", 61.0) and picked in info["distances"]
+
+
+def test_one_chord_with_only_c_left_is_c():
+    """남은 것이 C뿐이면 match_demo가 바로 맞춘다(폴백 아님): 수직 각."""
+    tr = runner(StubSource([[]]), skills=DemoSkills(), demo=DEMO)
+    tr._used = {"A", "B"}
+    got, _, _ = tr._demo_object(DetectedObject("us-1", 200.0, 190.0, 10.0, 0.0, 61.0, 0.5, "ultrasonic"))
+    assert (got.id, got.angle_deg) == ("C", 100.0)
+
+
+def test_one_chord_outside_every_range_takes_the_closest_and_skips_when_nothing_is_left():
+    tr = runner(StubSource([[]]), skills=DemoSkills(), demo=DEMO)
+    res = DetectedObject("us-1", 200.0, 190.0, 10.0, 120.0, 0.0, 0.5, "ultrasonic")  # L4(φ+90°) 120: 어느 대각선보다 길다
+    got, _, _ = tr._demo_object(res)
+    assert (got.id, got.angle_deg) == ("A", 10.0)  # A 대각선 104.4가 가장 가깝다
+    tr._used = {"A", "B", "C"}
+    assert tr._demo_object(res)[:2] == (None, None)
+
+
+@pytest.mark.parametrize("c4, c3, angle", [(0.0, 100.0, 10.0), (100.0, 0.0, 100.0)])
+def test_one_long_chord_means_the_long_axis_is_along_the_measured_line(c4, c3, angle):
+    """c=100 한 현은 A 하나만 맞고 match_demo는 각도 None: 잰 선(L3=φ, L4=φ+90)이 긴 축이다."""
+    sk, logs = DemoSkills(), []
+    sk.ctl._emit = lambda kind, level, code, data: logs.append(code)
+    got, _, _ = runner(StubSource([[]]), skills=sk, demo=DEMO)._demo_object(DetectedObject("us-1", 200.0, 190.0, 10.0, c4, c3, 0.5, "ultrasonic"))
+    assert (got.id, got.angle_deg) == ("A", angle) and "US-MATCH-NO-ANGLE" not in logs
+
+
+def test_other_missing_angle_warns_and_uses_the_longer_chord_and_the_square_stays_unknown(monkeypatch):
+    sk, logs = DemoSkills(), []
+    sk.ctl._emit = lambda kind, level, code, data: logs.append((level, code))
+    tr = runner(StubSource([[]]), skills=sk, demo=DEMO)
+    res = DetectedObject("us-1", 200.0, 190.0, None, 80.0, 40.0, 0.5, "ultrasonic")
+    stub_match(monkeypatch, lambda *a, **kw: ("C", None))
+    assert tr._demo_object(res)[0].angle_deg == 90.0 and logs == [("WARN", "US-MATCH-NO-ANGLE")]
+    stub_match(monkeypatch, lambda *a, **kw: ("B", None))
+    assert tr._demo_object(res)[0].angle_deg is None and len(logs) == 1

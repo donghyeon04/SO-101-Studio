@@ -155,7 +155,50 @@ def test_a_single_read_glitch_does_not_become_comm_lost(svc):
     h.comm_ok(10.35, "read")  # 읽기가 다시 됐다
     assert h.comm_lost(11.5) is None  # 회복 뒤에는 시간이 지나도 끊김이 아니다
     h.comm_failed(11.6, "read")
+    h.comm_failed(11.8, "read")
     assert h.comm_lost(12.0) is None and h.comm_lost(12.1) == "comm_lost"  # 새 끊김은 새 시계(11.6)로 0.5초
+
+
+@pytest.mark.parametrize("since_ok", [0.3, 0.9])
+def test_one_slow_failed_read_waits_for_a_second_read_before_comm_lost(since_ok):
+    """12-04 실물 CHECK: 중계 읽기 1번(약 0.25초)이 실패하고 바로 회복했는데, 끊김을 마지막 성공부터 재서 comm_lost가 4번 났다."""
+    h = HealthMonitor()
+    h.comm_ok(10.0, "read")
+    assert h.comm_failed(10.0 + since_ok, "read") is None
+    assert h.comm_lost(10.0 + since_ok + 0.3) is None  # 다시 읽어 보지 않았으면 시간만으로는 끊김이 아니다
+    assert h.comm_failed(10.0 + since_ok + 0.35, "read") == "comm_lost"  # 다시 읽어도 실패하면 끊김
+
+
+def test_status_loop_survives_one_slow_failed_read(svc):
+    """실제 상태 루프·제어 루프: 0.3초 걸려 실패한 읽기 1번 뒤 회복되면 fault가 아니다."""
+    orig, failed = svc.driver.read_joints, []
+
+    def once():
+        if not failed and threading.current_thread() is svc._status_thread:
+            failed.append(1)
+            time.sleep(0.4)
+            raise ConnectionError("no status packet")
+        return orig()
+
+    svc.driver.read_joints = once
+    time.sleep(1.2)
+    assert failed and svc.ctl.state != "fault", svc.ctl.fault
+
+
+def test_silent_bus_faults_when_the_probe_read_also_fails(svc):
+    """상태 읽기 실패 직후의 추가 읽기(ARM-LOAD-PROBE)도 실패하면 두 번째 실패로 센다: 정지 중 끊김 감지가 다음 상태 주기까지 밀리지 않는다."""
+    def broken():
+        raise ConnectionError("no status packet")
+
+    svc._stop_status.set()  # 상태 스레드를 멈추고 한 바퀴를 직접 돌린다
+    svc._status_thread.join(1)
+    svc.ctl.close()
+    svc.ctl.health.comm_ok(svc.ctl.clock.now() - 0.6, "read")
+    svc._stop_status.clear()
+    svc.driver.read_health = svc.driver.read_joints = broken
+    svc._probe_t = -1e9
+    svc._status_once()
+    assert svc.ctl.fault == "comm_lost"
 
 
 # ---- 토크 반복, 끊김 중 프로브

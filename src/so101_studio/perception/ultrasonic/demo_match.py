@@ -62,5 +62,7 @@ def match_demo(check_result, objects, used, *, chord_tol_mm=12.0, ambiguous_mm=3
         delta = abs((theta - base + 45) % 90 - 45)
         angle = (base if delta < 22.5 else base + 45) % 90
     else:
-        angle = None if phi is None else float(theta)  # R <= 0.3(angle_deg 없음)이면 θ = φ = 모름
+        # R <= 0.3(angle_deg 없음)이면 CHECK는 0°/90° 선을 갔고 θ와 180° − θ를 못 가른다: 긴 현 쪽 축이 긴 축이다.
+        # None으로 주면 집기가 0°로 보고 긴 변으로 벌린다(12-04 실물 121932 us-2)
+        angle = float(theta) if phi is not None else (90.0 if c4 > c3 else 0.0)
     return o["id"], angle

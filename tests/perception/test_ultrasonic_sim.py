@@ -492,6 +492,7 @@ def test_run_cycle_goes_to_wait_pose_only_first_and_after_failed_pick(tmp_path, 
     def waits(rescan_home, fail_pick):
         cfg, clk, esp, arm = build([Box(215, 170, 0)], arm_kw={"wait_pose": wait})
         src = make_source(cfg, clk, esp, arm, tmp_path)
+        src.cfg.radar["shadow_rise_mm"] = 0  # 이 시험은 대기 자세만 센다: 시뮬레이션 소음의 헛 그림자 CHECK를 빼 둔다
         moves, move = [], arm.move
         arm.move = lambda to, z, speed=None: (moves.append(tuple(to)), move(to, z, speed))[1]
         if fail_pick:  # 확인 결과가 실제 물체에서 100mm 벗어나 집기 실패(miss)

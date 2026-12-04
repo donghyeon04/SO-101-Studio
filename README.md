@@ -6,7 +6,7 @@
 
 *Pick-and-place for the SO-101 arm using two low-cost ultrasonic sensors instead of a camera — web GUI, kinematic and MuJoCo physics simulators, ACT imitation learning. Windows, Python 3.12. Docs in Korean.*
 
-![status](https://img.shields.io/badge/status-v0.8%20(시뮬레이션%20검증)-orange)
+![status](https://img.shields.io/badge/status-v0.9%20(시뮬레이션%20검증)-orange)
 ![python](https://img.shields.io/badge/python-3.12-blue)
 ![platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT-green)
@@ -15,7 +15,7 @@
 
 </div>
 
-> **지금 상태 (2026-12-04, v0.8)**: 시뮬레이션에서는 인식부터 집어 옮기기까지 처음부터 끝까지 돈다. 실물에서는 초음파로 물체를 찾아 시연 물체 목록(`config/demo_objects.yaml`)과 맞춰 보고 정해진 자리에 옮긴다(물체 하나씩 성공, 목록에 없거나 한 변만 잰 물체는 빈 자리로). 연결 끊김 오판(읽기 1회 실패)을 고쳤고, 다음 실행도 이미 놓은 자리를 기억한다(운영 페이지 "놓은 자리 비우기"로 지움). 45°로 비스듬히 놓은 물체는 메아리가 길어진 방향을 "그림자 후보"로 잡아 찾고, GUI는 시연 목록 이름과 놓는 자리를 3D·2D에 표시한다. 물체 크기 측정 보정은 진행 중이다. 아래 숫자는 모두 시뮬레이션 값이다.
+> **지금 상태 (2026-12-04, v0.9)**: 시뮬레이션에서는 인식부터 집어 옮기기까지 처음부터 끝까지 돈다. 실물에서는 초음파로 물체를 찾아 시연 물체 목록(`config/demo_objects.yaml`)과 맞춰 보고 정해진 자리에 옮긴다(물체 하나씩 성공, 목록에 없거나 한 변만 잰 물체는 빈 자리로). 연결 끊김 오판(읽기 1회 실패)을 고쳤고, 다음 실행도 이미 놓은 자리를 기억한다(운영 페이지 "놓은 자리 비우기"로 지움). 45°로 비스듬히 놓은 물체는 메아리가 길어진 방향을 "그림자 후보"로 잡아 찾고, GUI는 시연 목록 이름과 놓는 자리를 3D·2D에 표시한다. 물체 크기 측정 보정은 진행 중이다. 아래 숫자는 모두 시뮬레이션 값이다.
 
 ## 목차
 1. [무엇을 하는 프로그램인가](#1-무엇을-하는-프로그램인가)
